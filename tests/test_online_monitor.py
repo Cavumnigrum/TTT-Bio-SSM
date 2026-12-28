@@ -28,6 +28,7 @@ from medaittt.shards.schema import (
     WAVE_CHANNELS,
     WAVE_SAMPLES,
 )
+from medaittt.train.sampler import stack_token_batches
 from medaittt.train.stages import (
     LayerSVDBasis,
     Stage3Artifacts,
@@ -77,29 +78,6 @@ def _make_batched_slice(batch: TokenBatch, start: int | None = None, end: int | 
     """Формирует батчированный срез ``(1, L, ...)`` для вызовов Stage 1 / Stage 2."""
     sl = slice(start, end) if start is not None else slice(None)
     return TokenBatch(**{k: getattr(batch, k)[sl].unsqueeze(0) for k in batch.__dataclass_fields__})
-
-
-def _make_stationary_population(mu_values: list[float], n_tokens: int = 260) -> list[TokenBatch]:
-    """Создаёт набор стационарных субъектов с разными скоростями релаксации ``mu``."""
-    population: list[TokenBatch] = []
-    for idx, mu in enumerate(mu_values):
-        adapter = SyntheticBifurcationAdapter(
-            n_subjects=4,
-            n_tokens=n_tokens,
-            cal_tokens=max(2, n_tokens // 3),
-            dt_sec=60.0,
-            mu_stable=mu,
-            mu_critical=mu * 0.99,
-            sigma_noise=0.25,
-            circadian_amp=0.1,
-            impulse_amp=0.35,
-            impulse_prob=0.02,
-            seed=900 + idx * 31,
-        )
-        for s_idx, (stream, _events) in enumerate(adapter.iter_subjects()):
-            if s_idx >= 2:
-                population.append(_tokens_np_to_batch(resample_stream_to_tokens(stream)[0]))
-    return population
 
 
 def _install_ortho_basis_and_build_stage3(
@@ -473,21 +451,50 @@ def test_ftle_max_history_deque_and_validation() -> None:
 
 
 def test_online_monitor_boiling_frog_full_vs_ungated() -> None:
-    """Эксперимент «Лягушка в кипятке»: проверяет заморозку вентиля, тревогу и дрейф эталона.
+    """Эксперимент «Лягушка в кипятке»: заморозка вентиля, тревога, дрейф эталона и пик tilde_s.
 
-    На малой CPU-модели ``tiny`` с онлайн-обновлением по ``Aux-TTT`` (без прямого
-    градиента по ``JEPAHead``) амплитуда снижения ``tilde_s`` в режиме ``ungated``
-    ограничена; тест фиксирует честные наблюдаемые свойства строго при ``t < event_time_sec``.
+    Короткий претрейн (Stage 1 + Stage 2 с ``k_inner=2``) проводится на популяции с
+    разными уровнями равновесия ``x*`` и скоростями релаксации ``mu``. На тестовом
+    субъекте из ``SyntheticBifurcationAdapter`` после Фазы I добавлен плавный
+    предкризисный сдвиг равновесия аттрактора ``delta_x*(t)`` (нормальная форма
+    седлоузловой бифуркации). Все метрики оцениваются строго при ``t < event_time_sec``.
     """
     torch.manual_seed(42)
     cfg = ModelConfig.tiny()
     model = MedAITTTModel(cfg)
-    population = _make_stationary_population([0.1, 0.5, 0.85], n_tokens=48)
+
+    # Популяция стационарных режимов с разными уровнями равновесия и релаксацией mu.
+    population: list[TokenBatch] = []
+    for idx, (mu, level) in enumerate([(0.15, -1.5), (0.35, -0.5), (0.55, 0.0), (0.75, 0.8), (0.85, 1.5)]):
+        ad = SyntheticBifurcationAdapter(
+            n_subjects=4,
+            n_tokens=40,
+            cal_tokens=13,
+            dt_sec=60.0,
+            mu_stable=mu,
+            mu_critical=mu * 0.99,
+            sigma_noise=0.25,
+            circadian_amp=0.1,
+            impulse_amp=0.35,
+            impulse_prob=0.02,
+            seed=900 + idx * 31,
+        )
+        for s_idx, (stream, _events) in enumerate(ad.iter_subjects()):
+            if s_idx == 2:
+                tok = _tokens_np_to_batch(resample_stream_to_tokens(stream)[0])
+                population.append(
+                    TokenBatch(
+                        **{
+                            k: (v + level if k == "x_num" else v)
+                            for k, v in ((f, getattr(tok, f)) for f in tok.__dataclass_fields__)
+                        }
+                    )
+                )
 
     eval_adapter = SyntheticBifurcationAdapter(
         n_subjects=4,
-        n_tokens=96,
-        cal_tokens=28,
+        n_tokens=72,
+        cal_tokens=24,
         dt_sec=60.0,
         mu_stable=0.85,
         mu_critical=0.02,
@@ -498,41 +505,56 @@ def test_online_monitor_boiling_frog_full_vs_ungated() -> None:
         seed=123,
     )
     deconv_stream, deconv_events = next(eval_adapter.iter_subjects())
-    deconv_subject = _tokens_np_to_batch(resample_stream_to_tokens(deconv_stream)[0])
+    raw_deconv = _tokens_np_to_batch(resample_stream_to_tokens(deconv_stream)[0])
+    # Плавный предкризисный сдвиг равновесия x*(t) после Фазы I (седлоузловая бифуркация).
+    n_tok = int(raw_deconv.x_num.shape[0])
+    eq_drift = torch.zeros((n_tok, 1), dtype=torch.float32)
+    eq_drift[24:] = torch.linspace(0.0, 1.5, n_tok - 24).unsqueeze(1)
+    deconv_subject = TokenBatch(
+        **{
+            k: (v + eq_drift if k == "x_num" else v)
+            for k, v in ((f, getattr(raw_deconv, f)) for f in raw_deconv.__dataclass_fields__)
+        }
+    )
     event_time_sec = float(deconv_events[0].event_time_sec)
 
-    opt1 = torch.optim.AdamW(model.parameters(), lr=6e-3, weight_decay=0.0)
-    for step_idx in range(3):
+    # Батчевый претрейн B=5 на коротких окнах ускоряет Stage 1/Stage 2 в ~3x на CPU.
+    population_batch = stack_token_batches(population)
+    cal_batch = TokenBatch(**{k: getattr(population_batch, k)[:, :18] for k in population_batch.__dataclass_fields__})
+    eval_batch = TokenBatch(**{k: getattr(population_batch, k)[:, 20:38] for k in population_batch.__dataclass_fields__})
+
+    opt1 = torch.optim.AdamW(model.parameters(), lr=8e-3, weight_decay=0.0)
+    for _step_idx in range(6):
         run_stage1_step(
             model,
-            _make_batched_slice(population[step_idx % len(population)]),
+            population_batch,
             opt1,
             modality_dropout_p=0.0,
             lambda_vic=0.5,
             lambda_aux=0.5,
         )
 
-    stage3 = _install_ortho_basis_and_build_stage3(model, population[0], basis_scale=0.1)
+    stage3 = _install_ortho_basis_and_build_stage3(model, population[2], basis_scale=0.1)
     log_eta = torch.nn.Parameter(torch.full((2,), -1.5))
-    opt2 = build_stage2_optimizer(model, log_eta, lr=5e-3, weight_decay=0.0)
-    subj = population[0]
-    run_stage2_bilevel_step(
-        model,
-        _make_batched_slice(subj, 0, 20),
-        _make_batched_slice(subj, 24, 44),
-        opt2,
-        log_eta,
-        k_inner=1,
-        max_frob_radius=3.0,
-    )
+    opt2 = build_stage2_optimizer(model, log_eta, lr=8e-3, weight_decay=0.0)
+    for _step_idx in range(4):
+        run_stage2_bilevel_step(
+            model,
+            cal_batch,
+            eval_batch,
+            opt2,
+            log_eta,
+            k_inner=2,
+            max_frob_radius=3.0,
+        )
 
     preset = MonitorRegimePreset(
         name="synthetic_bifurcation",
         dt_nominal_sec=60.0,
         skip_initial_sec=0.0,
-        t_cal_sec=27 * 60.0,
-        window_sec=8 * 60.0,
-        stride_sec=2 * 60.0,
+        t_cal_sec=23 * 60.0,
+        window_sec=10 * 60.0,
+        stride_sec=4 * 60.0,
         ttt_batch_size=4,
         max_rank_cap=4,
         k_persist=2,
@@ -543,7 +565,7 @@ def test_online_monitor_boiling_frog_full_vs_ungated() -> None:
         preset=preset,
         mode="full",
         fixed_rank_override=4,
-        lr_cal=0.05,
+        lr_cal=0.02,
         lr_online=0.8,
         gamma_ewc=0.0,
         max_frob_radius=3.0,
@@ -554,7 +576,7 @@ def test_online_monitor_boiling_frog_full_vs_ungated() -> None:
         preset=preset,
         mode="ungated",
         fixed_rank_override=4,
-        lr_cal=0.05,
+        lr_cal=0.02,
         lr_online=0.8,
         gamma_ewc=0.0,
         max_frob_radius=3.0,
@@ -585,11 +607,11 @@ def test_online_monitor_boiling_frog_full_vs_ungated() -> None:
         assert torch.equal(s_ref.U1, s_work.U1)
     ref_delta_full = mon_full.ref_fast_states[0].delta_norm()
     ref_delta_ungated = mon_ungated.ref_fast_states[0].delta_norm()
-    assert ref_delta_full < 0.25
+    assert ref_delta_full < 0.1
     assert ref_delta_ungated > ref_delta_full * 10.0
 
-    # 3) Конечность и сравнение предсобытийного пикового tilde_s.
+    # 3) В режиме full предсобытийный пиковый tilde_s строго выше, чем в ungated.
     peak_tilde_full = max(out.tilde_s for out in mon_full_steps)
     peak_tilde_ungated = max(out.tilde_s for out in mon_ungated_steps)
     assert math.isfinite(peak_tilde_full) and math.isfinite(peak_tilde_ungated)
-    assert peak_tilde_full > 0.0 and peak_tilde_ungated > 0.0
+    assert peak_tilde_full > peak_tilde_ungated
