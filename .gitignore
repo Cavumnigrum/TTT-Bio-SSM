@@ -9,3 +9,5 @@ data/
 checkpoints/
 .pytest_cache/
 *.bak
+.worktrees/
+.superpowers/
