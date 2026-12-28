@@ -51,6 +51,9 @@ HR_CHANNEL_INDEX: dict[str, int] = {
     "synthetic_bifurcation": 0,
 }
 
+# Адаптеры без витальных каналов (HR/RHR/SpO2/Temp/SBP/Resp) для NEWS2/NightSignal/Scheffer.
+NO_VITAL_CHANNEL_DATASETS: frozenset[str] = frozenset({"wichers_csd"})
+
 
 def resolve_channel_index(
     channel_table: Mapping[str, int],

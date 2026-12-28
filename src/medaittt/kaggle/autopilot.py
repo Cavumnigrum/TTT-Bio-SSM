@@ -168,17 +168,19 @@ class AutopilotStepResult:
 def _parse_kernel_status(raw_output: str) -> str:
     """Извлекает нормализованный статус ядра из текстового или JSON-вывода Kaggle CLI."""
     stripped = raw_output.strip()
+    status: str | None = None
     if stripped.startswith("{"):
         try:
             data = json.loads(stripped)
         except json.JSONDecodeError:
             data = None
         if isinstance(data, Mapping) and "status" in data:
-            return str(data["status"]).strip().lower()
-    match = _STATUS_QUOTED_RE.search(stripped)
-    if match is not None:
-        return match.group(1).strip().lower()
-    return stripped.lower()
+            status = str(data["status"])
+    if status is None:
+        match = _STATUS_QUOTED_RE.search(stripped)
+        status = match.group(1) if match is not None else stripped
+    # Новые версии Kaggle CLI печатают enum с префиксом KernelWorkerStatus.
+    return status.strip().lower().removeprefix("kernelworkerstatus.")
 
 
 def _load_metrics_losses(metrics_path: Path) -> tuple[list[float], bool]:
@@ -249,13 +251,16 @@ def _detect_anomaly(
             )
 
     if len(metrics_losses) >= 4:
-        baseline = statistics.median(metrics_losses[: max(1, len(metrics_losses) // 2)])
+        half = max(1, len(metrics_losses) // 2)
+        baseline = statistics.median(metrics_losses[:half])
         if baseline > 0.0:
             threshold = max(baseline * loss_spike_factor, loss_spike_abs_min)
-            if metrics_losses[-1] > threshold:
+            # Проверяем весь хвост второй половины, чтобы не пропустить сгладившийся всплеск.
+            tail_max = max(metrics_losses[half:])
+            if tail_max > threshold:
                 return (
                     "loss_spike",
-                    f"Всплеск лосса внутри сессии: {metrics_losses[-1]:.4f} > {threshold:.4f}.",
+                    f"Всплеск лосса внутри сессии: {tail_max:.4f} > {threshold:.4f}.",
                 )
     return None
 
@@ -539,7 +544,8 @@ class AutopilotOrchestrator:
             return self._handle_failure(state, "В выходе Kaggle отсутствует session.json", planned_commands)
 
         session: Mapping[str, Any] = json.loads(session_path.read_text(encoding="utf-8"))
-        if not explicit_remaining_hours and session.get("elapsed_sec") is not None:
+        # В dry_run не списываем GPU-часы, чтобы повторные пробные запуски не портили квоту.
+        if not self.dry_run and not explicit_remaining_hours and session.get("elapsed_sec") is not None:
             try:
                 elapsed_sec = float(session["elapsed_sec"])
             except (TypeError, ValueError):

@@ -20,6 +20,7 @@ from sklearn.model_selection import GroupKFold
 from medaittt.config import MonitorRegimePreset
 from medaittt.eval.baselines import (
     HR_CHANNEL_INDEX,
+    NO_VITAL_CHANNEL_DATASETS,
     News2Baseline,
     NightSignalBaseline,
     RHR_CHANNEL_INDEX,
@@ -476,7 +477,7 @@ class BenchmarkSuiteRunner:
         jepa_only_stage3: Stage3Artifacts | None = None,
         train_shard_dir: Path | None = None,
         train_events_path: Path | None = None,
-        clinical_rule: Literal["news2", "nightsignal"] = "news2",
+        clinical_rule: Literal["news2", "nightsignal", "skip"] = "news2",
         target_fars_per_day: Sequence[float] = (0.05, 0.10),
         per_operation_mode: bool = False,
         rank_scan: Sequence[int] = _DEFAULT_RANK_SCAN,
@@ -503,7 +504,9 @@ class BenchmarkSuiteRunner:
         events: list[ClinicalEventRecord],
         sepsis_shift_sec: float,
     ) -> tuple[str, dict[str, object]]:
-        """Запускает клиническое правило NEWS2 или NightSignal с явным индексом канала."""
+        """Запускает клиническое правило NEWS2/NightSignal или явно пропускает при отсутствии каналов."""
+        if self.clinical_rule == "skip":
+            return "clinical_rule", {"status": "skipped_no_vital_channels", "metrics": None}
         if self.clinical_rule == "nightsignal":
             key = "clinical_rule_nightsignal"
             rhr_idx = resolve_channel_index(RHR_CHANNEL_INDEX, dataset_id, role="RHR")
@@ -613,19 +616,26 @@ class BenchmarkSuiteRunner:
         rule_key, rule_entry = self._run_clinical_rule(dataset_id, subjects, events, sepsis_shift_sec)
         configurations[rule_key] = rule_entry
 
-        hr_idx = resolve_channel_index(HR_CHANNEL_INDEX, dataset_id, role="HR")
-        scheffer = SchefferClassicalCSDBaseline(hr_channel_idx=hr_idx)
-        sch_traces = [scheffer.predict_subject(tok, sid, self.preset) for sid, tok in subjects]
-        configurations["classical_csd_scheffer"] = _metrics_to_entry(
-            evaluate_cohort_traces(
-                sch_traces,
-                events,
-                k_persist=self.preset.k_persist,
-                target_fars_per_day=self.target_fars_per_day,
-                per_operation_mode=self.per_operation_mode,
-                sepsis_onset_shift_sec=sepsis_shift_sec,
+        if dataset_id in NO_VITAL_CHANNEL_DATASETS:
+            # У wichers_csd нет ЧСС; вместо падения явно отмечаем пропуск одномерного CSD Scheffer.
+            configurations["classical_csd_scheffer"] = {
+                "status": "skipped_no_vital_channels",
+                "metrics": None,
+            }
+        else:
+            hr_idx = resolve_channel_index(HR_CHANNEL_INDEX, dataset_id, role="HR")
+            scheffer = SchefferClassicalCSDBaseline(hr_channel_idx=hr_idx)
+            sch_traces = [scheffer.predict_subject(tok, sid, self.preset) for sid, tok in subjects]
+            configurations["classical_csd_scheffer"] = _metrics_to_entry(
+                evaluate_cohort_traces(
+                    sch_traces,
+                    events,
+                    k_persist=self.preset.k_persist,
+                    target_fars_per_day=self.target_fars_per_day,
+                    per_operation_mode=self.per_operation_mode,
+                    sepsis_onset_shift_sec=sepsis_shift_sec,
+                )
             )
-        )
 
         m_frozen, _ = _run_monitor_config(
             self.model,

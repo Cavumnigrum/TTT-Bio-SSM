@@ -524,27 +524,48 @@ def run_stage2_bilevel_step(
     )
 
 
+def _canonicalize_columns(eigvecs: Tensor) -> Tensor:
+    """Канонизирует знак каждого столбца: элемент с наибольшим модулем ``>= 0``."""
+    if eigvecs.numel() == 0:
+        return eigvecs
+    max_idx = eigvecs.abs().argmax(dim=0)
+    col_idx = torch.arange(eigvecs.shape[1], device=eigvecs.device)
+    lead_vals = eigvecs[max_idx, col_idx]
+    signs = torch.where(lead_vals < 0, -torch.ones_like(lead_vals), torch.ones_like(lead_vals))
+    return eigvecs * signs.unsqueeze(0)
+
+
 def _compute_cov_svd_pair(
-    grad_mean: Tensor,
+    cov_l: Tensor,
+    cov_r: Tensor,
     rank: int,
     basis_scale: float,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    """Извлекает согласованные сингулярные пары ``(u_k, v_k)`` через единое SVD.
+    """Извлекает top-``r`` ортонормированных направлений из ковариаций ``E[g g^T]`` и ``E[g^T g]``.
 
-    В отличие от раздельных разложений ``eigh(E[g g^T])`` и ``eigh(E[g^T g])``,
-    один вызов ``torch.linalg.svd`` гарантирует парность левых и правых векторов
-    и общие сингулярные значения даже при вырожденном спектре.
+    Использует симметричные операторы второго момента в FP64 вместо ``svd(E[g])``:
+    противоположно направленные градиенты ``±g`` не гасят друг друга при накоплении,
+    а память остаётся ``O(1)`` по числу сегментов (спека §5.3).
     """
-    h_dim, d_dim = int(grad_mean.shape[0]), int(grad_mean.shape[1])
+    h_dim, d_dim = int(cov_l.shape[0]), int(cov_r.shape[0])
+    if cov_l.shape != (h_dim, h_dim) or cov_r.shape != (d_dim, d_dim):
+        raise ValueError(
+            f"Некорректные формы ковариаций: cov_l={tuple(cov_l.shape)}, cov_r={tuple(cov_r.shape)}."
+        )
     if rank > min(h_dim, d_dim):
         raise ValueError(
             f"Ранг SVD ({rank}) превышает min(h, d) = {min(h_dim, d_dim)} "
-            f"для матрицы градиента формы ({h_dim}, {d_dim})."
+            f"для ковариаций ({h_dim}, {h_dim}) и ({d_dim}, {d_dim})."
         )
-    u_full, sv_full, vh_full = torch.linalg.svd(grad_mean, full_matrices=False)
-    u_ortho = u_full[:, :rank]
-    v_ortho = vh_full[:rank, :].t()
-    sv = sv_full[:rank].to(dtype=torch.float32)
+    sym_l = 0.5 * (cov_l + cov_l.t())
+    sym_r = 0.5 * (cov_r + cov_r.t())
+    evals_l_all, evecs_l_all = torch.linalg.eigh(sym_l)
+    evals_r_all, evecs_r_all = torch.linalg.eigh(sym_r)
+    evals_l = evals_l_all.flip(0)[:rank].clamp_min(0.0)
+    evals_r = evals_r_all.flip(0)[:rank].clamp_min(0.0)
+    u_ortho = _canonicalize_columns(evecs_l_all.flip(1)[:, :rank])
+    v_ortho = _canonicalize_columns(evecs_r_all.flip(1)[:, :rank])
+    sv = torch.sqrt((0.5 * (evals_l + evals_r)).clamp_min(0.0)).to(dtype=torch.float32)
     return (
         (u_ortho * basis_scale).to(dtype=torch.float32),
         (v_ortho * basis_scale).to(dtype=torch.float32),
@@ -561,14 +582,16 @@ def _accumulate_gradient_svd_bases(
     max_anchor_segments: int,
     target_device: torch.device,
 ) -> tuple[tuple[LayerSVDBasis, LayerSVDBasis], TokenBatch]:
-    """Оценивает Gradient-SVD базисы в FP32/FP64 и собирает буфер якорных сегментов."""
+    """Оценивает Gradient-SVD базисы через ковариации ``E[g g^T]`` / ``E[g^T g]`` в FP64."""
     grad_stats: list[dict[str, Tensor]] = []
     for block in model.ettt_layers:
         h, d = block.ttt_mlp_hidden, block.d_model
         grad_stats.append(
             {
-                "gm1": torch.zeros((h, d), dtype=torch.float64, device=target_device),
-                "gm2": torch.zeros((d, h), dtype=torch.float64, device=target_device),
+                "cov_l1": torch.zeros((h, h), dtype=torch.float64, device=target_device),
+                "cov_r1": torch.zeros((d, d), dtype=torch.float64, device=target_device),
+                "cov_l2": torch.zeros((d, d), dtype=torch.float64, device=target_device),
+                "cov_r2": torch.zeros((h, h), dtype=torch.float64, device=target_device),
             }
         )
 
@@ -618,8 +641,13 @@ def _accumulate_gradient_svd_bases(
                 g_w1, g_w2 = torch.autograd.grad(loss, (w1_req, w2_req))
 
             stats = grad_stats[idx]
-            stats["gm1"].add_(g_w1.detach().to(dtype=torch.float64))
-            stats["gm2"].add_(g_w2.detach().to(dtype=torch.float64))
+            g1_64 = g_w1.detach().to(dtype=torch.float64)
+            g2_64 = g_w2.detach().to(dtype=torch.float64)
+            # addmm_ накапливает второй момент in-place без лишних аллокаций g @ g^T.
+            stats["cov_l1"].addmm_(g1_64, g1_64.t())
+            stats["cov_r1"].addmm_(g1_64.t(), g1_64)
+            stats["cov_l2"].addmm_(g2_64, g2_64.t())
+            stats["cov_r2"].addmm_(g2_64.t(), g2_64)
 
     if valid_seg_count == 0:
         raise ValueError(
@@ -630,8 +658,12 @@ def _accumulate_gradient_svd_bases(
     bases: list[LayerSVDBasis] = []
     for block, stats in zip(model.ettt_layers, grad_stats):
         rank = block.lora_max_rank
-        u1_i, v1_i, s1 = _compute_cov_svd_pair(stats["gm1"] / denom, rank, basis_scale)
-        u2_i, v2_i, s2 = _compute_cov_svd_pair(stats["gm2"] / denom, rank, basis_scale)
+        u1_i, v1_i, s1 = _compute_cov_svd_pair(
+            stats["cov_l1"] / denom, stats["cov_r1"] / denom, rank, basis_scale
+        )
+        u2_i, v2_i, s2 = _compute_cov_svd_pair(
+            stats["cov_l2"] / denom, stats["cov_r2"] / denom, rank, basis_scale
+        )
         block.install_gradient_svd_basis(u1_i, v1_i, u2_i, v2_i)
         bases.append(
             LayerSVDBasis(

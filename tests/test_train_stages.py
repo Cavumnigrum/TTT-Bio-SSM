@@ -742,26 +742,50 @@ def test_stage1_nan_in_padding_isolated(tmp_path: Path) -> None:
                 assert torch.isfinite(param.grad).all(), f"NaN/Inf градиент в {name}"
 
 
-def test_cov_svd_pair_counterexample_paired_vectors() -> None:
-    """Проверяет парность (u_k, v_k) на контрпримере ревьюера с вырожденным правым спектром."""
+def test_cov_svd_pair_second_moment_symmetric_signs_and_canonicalization() -> None:
+    """Проверяет ковариационный Gradient-SVD на симметричных ``±g`` (где ``E[g] == 0``) и канонизацию знака."""
     from medaittt.train.stages import _compute_cov_svd_pair
 
-    g1 = torch.tensor([[1.0, 1.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=torch.float64)
-    g2 = torch.tensor([[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]], dtype=torch.float64)
-    g3 = torch.tensor([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=torch.float64)
-    grad_mean = (g1 + g2 + g3) / 3.0
+    g_pos = torch.tensor(
+        [
+            [3.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0],
+        ],
+        dtype=torch.float64,
+    )
+    g_neg = -g_pos
+    # Средний градиент строго нулевой, поэтому старый svd(E[g]) полностью вырождался.
+    assert torch.allclose(0.5 * (g_pos + g_neg), torch.zeros_like(g_pos), atol=1e-12)
+    cov_l = 0.5 * (g_pos @ g_pos.t() + g_neg @ g_neg.t())
+    cov_r = 0.5 * (g_pos.t() @ g_pos + g_neg.t() @ g_neg)
 
-    u, v, sv = _compute_cov_svd_pair(grad_mean, rank=3, basis_scale=1.0)
+    u, v, sv = _compute_cov_svd_pair(cov_l, cov_r, rank=3, basis_scale=1.0)
     assert torch.allclose(u.t() @ u, torch.eye(3), atol=1e-6)
     assert torch.allclose(v.t() @ v, torch.eye(3), atol=1e-6)
     assert bool((sv[:-1] >= sv[1:] - 1e-6).all())
+    assert torch.allclose(sv, torch.tensor([3.0, 1.0, 0.0], dtype=torch.float32), atol=1e-5)
 
-    gm32 = grad_mean.float()
-    assert torch.allclose(gm32 @ v, u * sv.unsqueeze(0), atol=1e-6)
-    assert torch.allclose(gm32.t() @ u, v * sv.unsqueeze(0), atol=1e-6)
-    diag_proj = torch.diag(u.t() @ gm32 @ v)
-    assert torch.allclose(diag_proj, sv, atol=1e-6)
-    assert float(diag_proj[0].item()) > 0.4
+    # Проверяем канонизацию знака: max-abs элемент каждого столбца неотрицателен.
+    for mat in (u, v):
+        for col in range(mat.shape[1]):
+            idx = int(mat[:, col].abs().argmax().item())
+            assert float(mat[idx, col].item()) >= 0.0
+
+    # Проверка доминирующих направлений для первого сингулярного вектора.
+    assert torch.allclose(u[:, 0], torch.tensor([1.0, 0.0, 0.0]), atol=1e-6)
+    assert torch.allclose(v[:, 0], torch.tensor([1.0, 0.0, 0.0]), atol=1e-6)
+
+    # Неквадратная ковариация и превышение ранга дают ValueError.
+    with pytest.raises(ValueError):
+        _compute_cov_svd_pair(torch.eye(2, dtype=torch.float64), torch.eye(3, dtype=torch.float64), rank=3, basis_scale=1.0)
+    with pytest.raises(ValueError):
+        _compute_cov_svd_pair(
+            torch.zeros((3, 2), dtype=torch.float64),
+            torch.eye(2, dtype=torch.float64),
+            rank=1,
+            basis_scale=1.0,
+        )
 
 
 def test_probe_engram_segment_unbiased_sum_before_clamp(

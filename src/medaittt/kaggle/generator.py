@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -22,6 +23,13 @@ _EVAL_SLUG: str = "medaittt-eval"
 _INT_PATTERN: re.Pattern[str] = re.compile(r"^\d+$")
 _TABLE_BYTES_PATTERN: re.Pattern[str] = re.compile(r"(\d+)")
 _MAX_HOURS_LINE_PATTERN: re.Pattern[str] = re.compile(r"DEFAULT_MAX_HOURS\s*=\s*[0-9]+(?:\.[0-9]+)?")
+_EVAL_REGIME_CHOICES: tuple[str, ...] = (
+    "intraop_fast",
+    "icu_hourly",
+    "wearable_5min",
+    "wearable_short",
+    "chronic_daily",
+)
 
 # Честная таблица лицензий Open Access датасетов для выходных шардов.
 SHARDING_JOB_SPECS: tuple[tuple[str, str, str], ...] = (
@@ -416,8 +424,8 @@ def update_kernel_max_hours(kernel_dir: Path, max_hours: float) -> Path:
     Raises:
         ValueError: Если ``max_hours <= 0`` или маркер ``DEFAULT_MAX_HOURS`` не найден.
     """
-    if isinstance(max_hours, bool) or max_hours <= 0.0:
-        raise ValueError(f"Параметр max_hours должен быть > 0, получено: {max_hours!r}")
+    if isinstance(max_hours, bool) or not math.isfinite(max_hours) or max_hours <= 0.0:
+        raise ValueError(f"Параметр max_hours должен быть конечным и > 0, получено: {max_hours!r}")
     meta_path = Path(kernel_dir) / "kernel-metadata.json"
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     nb_path = Path(kernel_dir) / str(meta["code_file"])
@@ -443,13 +451,87 @@ def update_kernel_max_hours(kernel_dir: Path, max_hours: float) -> Path:
     return nb_path
 
 
-def _eval_worker_cell(shard_dataset_slugs: Sequence[str]) -> str:
+def _eval_worker_cell(
+    shard_dataset_slugs: Sequence[str],
+    *,
+    eval_regime: str = "intraop_fast",
+    stage3_shard_slug: str | None = None,
+    stage3_n_segments: int = 10000,
+    stage3_seq_len: int = 1024,
+    train_shard_slug: str | None = None,
+    train_events_relpath: str | None = None,
+) -> str:
     """Возвращает код ячейки калибровки Этапа 3 и сравнительного бенчмарка §5.7."""
-    shard_paths = [f"/kaggle/input/{slug.split('/')[-1]}" for slug in shard_dataset_slugs]
+    if eval_regime not in _EVAL_REGIME_CHOICES:
+        raise ValueError(f"Неизвестный режим eval_regime={eval_regime!r}. Допустимы: {_EVAL_REGIME_CHOICES}")
+    if isinstance(stage3_n_segments, bool) or not isinstance(stage3_n_segments, int) or stage3_n_segments <= 0:
+        raise ValueError(f"Параметр stage3_n_segments должен быть int > 0, получено: {stage3_n_segments!r}")
+    if isinstance(stage3_seq_len, bool) or not isinstance(stage3_seq_len, int) or stage3_seq_len <= 0:
+        raise ValueError(f"Параметр stage3_seq_len должен быть int > 0, получено: {stage3_seq_len!r}")
+    if train_events_relpath is not None:
+        if train_shard_slug is None:
+            raise ValueError("Параметр train_events_relpath требует явного указания train_shard_slug.")
+        rel = Path(train_events_relpath)
+        if not train_events_relpath.strip() or rel.is_absolute() or ".." in rel.parts:
+            raise ValueError(f"Некорректный относительный путь train_events_relpath: {train_events_relpath!r}")
+
+    if stage3_shard_slug is None:
+        if len(shard_dataset_slugs) == 1:
+            resolved_stage3_slug = shard_dataset_slugs[0]
+        else:
+            raise ValueError(
+                "При нескольких (или нулевых) shard_dataset_slugs требуется явно указать stage3_shard_slug."
+            )
+    else:
+        resolved_stage3_slug = stage3_shard_slug.strip()
+        if not resolved_stage3_slug:
+            raise ValueError("Параметр stage3_shard_slug не должен быть пустым.")
+
+    stage3_root = f"/kaggle/input/{resolved_stage3_slug.split('/')[-1]}"
+    eval_candidates = [
+        slug
+        for slug in shard_dataset_slugs
+        if slug != resolved_stage3_slug and slug != train_shard_slug
+    ]
+    eval_root = (
+        f"/kaggle/input/{eval_candidates[0].split('/')[-1]}"
+        if eval_candidates
+        else stage3_root
+    )
+    train_block = ""
+    train_args_block = ""
+    if train_shard_slug is not None:
+        cleaned_train_slug = train_shard_slug.strip()
+        if not cleaned_train_slug:
+            raise ValueError("Параметр train_shard_slug не должен быть пустым.")
+        train_root = f"/kaggle/input/{cleaned_train_slug.split('/')[-1]}"
+        resolved_events_rel = "events.parquet" if train_events_relpath is None else train_events_relpath
+        train_block = (
+            f"train_shard_dir = _resolve_single_shard(Path({train_root!r}), 'train_ood')\n"
+            f"train_events_path = train_shard_dir / {resolved_events_rel!r}\n"
+            f"if not train_events_path.is_file():\n"
+            f"    raise FileNotFoundError(f'Не найден файл событий train OOD: {{train_events_path}}')\n"
+        )
+        train_args_block = (
+            "eval_cmd.extend(['--train-shard-dir', str(train_shard_dir), "
+            "'--train-events', str(train_events_path)])\n"
+        )
+
     return f"""import json
 import subprocess
 import sys
 from pathlib import Path
+
+def _resolve_single_shard(root_path: Path, label: str) -> Path:
+    if (root_path / 'manifest.json').exists():
+        return root_path
+    if root_path.exists():
+        found = sorted(root_path.rglob('manifest.json'))
+        if len(found) == 1:
+            return found[0].parent
+        if len(found) > 1:
+            raise RuntimeError(f'В {{root_path}} найдено несколько шардов ({{label}}): {{[str(p.parent) for p in found]}}')
+    raise FileNotFoundError(f'Не найден шард ({{label}}) в {{root_path}}')
 
 candidates = []
 for session_file in Path('/kaggle/input').rglob('session.json'):
@@ -462,40 +544,34 @@ if not candidates:
 candidates.sort(key=lambda pair: pair[0], reverse=True)
 ckpt_path = candidates[0][1]
 
-shard_dir = None
-for raw_root in {shard_paths!r}:
-    root_path = Path(raw_root)
-    if (root_path / 'manifest.json').exists():
-        shard_dir = root_path
-        break
-    if root_path.exists():
-        found = sorted(root_path.rglob('manifest.json'))
-        if found:
-            shard_dir = found[0].parent
-            break
-if shard_dir is None:
-    raise FileNotFoundError('Не найден шард оценки в /kaggle/input/.')
-
+# Калибровка Этапа 3 привязана строго к stage3_shard_slug без перебора случайных папок.
+stage3_shard_dir = _resolve_single_shard(Path({stage3_root!r}), 'stage3')
+eval_shard_dir = _resolve_single_shard(Path({eval_root!r}), 'eval')
+{train_block}
 out_dir = Path('/kaggle/working/eval_results')
 out_dir.mkdir(parents=True, exist_ok=True)
 stage3_path = out_dir / 'stage3_artifacts.pt'
 
 subprocess.check_call([
     sys.executable, '-m', 'medaittt.cli', 'calibrate-stage3',
-    '--shard-dir', str(shard_dir),
+    '--shard-dir', str(stage3_shard_dir),
     '--checkpoint', str(ckpt_path),
     '--out', str(stage3_path),
     '--preset', 'base_12m',
+    '--n-segments', {str(stage3_n_segments)!r},
+    '--seq-len', {str(stage3_seq_len)!r},
 ])
-subprocess.check_call([
+eval_cmd = [
     sys.executable, '-m', 'medaittt.cli', 'eval-benchmark',
-    '--shard-dir', str(shard_dir),
+    '--shard-dir', str(eval_shard_dir),
     '--checkpoint', str(ckpt_path),
     '--stage3', str(stage3_path),
     '--out-dir', str(out_dir),
     '--preset', 'base_12m',
+    '--regime', {eval_regime!r},
     '--clinical-rule', 'auto',
-])"""
+]
+{train_args_block}subprocess.check_call(eval_cmd)"""
 
 
 class KagglePackageGenerator:
@@ -657,30 +733,55 @@ class KagglePackageGenerator:
         out_dir: Path,
         shard_dataset_slugs: list[str],
         max_hours: float = 10.75,
+        *,
+        init_max_hours: float = 0.5,
+        eval_regime: str = "intraop_fast",
+        stage3_shard_slug: str | None = None,
+        stage3_n_segments: int = 10000,
+        stage3_seq_len: int = 1024,
+        train_shard_slug: str | None = None,
+        train_events_relpath: str | None = None,
     ) -> dict[str, Path]:
         """Генерирует зеркальную четвёрку GPU-ядер Ping-Pong (``init``, ``a``, ``b``, ``eval``).
 
         Все тренировочные ядра изолированы от интернета (``enable_internet: False``) и не
-        используют ``Kaggle Secrets``.
+        используют ``Kaggle Secrets``. Ядро ``medaittt-train-init`` по умолчанию ограничено
+        30-минутным smoke-прогоном (``init_max_hours=0.5``) сохранения/резюма перед циклом
+        ``train-a`` ↔ ``train-b``.
 
         Args:
             out_dir: Корневая директория для папок ядер.
             shard_dataset_slugs: Список полных slug'ов датасетов шардов.
-            max_hours: Целевой бюджет одной сессии обучения в часах.
+            max_hours: Целевой бюджет одной рабочей сессии обучения (``a``/``b``) в часах.
+            init_max_hours: Бюджет независимого smoke-прогона ``medaittt-train-init`` в часах.
+            eval_regime: Имя пресета режима для ``eval-benchmark``.
+            stage3_shard_slug: Явный slug шарда ``pretrain_val`` для ``calibrate-stage3``.
+            stage3_n_segments: Число валидационных сегментов калибровки Этапа 3.
+            stage3_seq_len: Длина сегмента калибровки Этапа 3.
+            train_shard_slug: Опциональный slug train-шарда для OOD LightGBM-бейзлайна.
+            train_events_relpath: Относительный путь к ``events.parquet`` внутри ``train_shard_slug``.
 
         Returns:
             Словарь ``{slug: path}`` для четырёх ядер Ping-Pong.
         """
-        if max_hours <= 0.0:
-            raise ValueError(f"Параметр max_hours должен быть > 0, получено: {max_hours!r}")
+        if isinstance(max_hours, bool) or not math.isfinite(max_hours) or max_hours <= 0.0:
+            raise ValueError(f"Параметр max_hours должен быть конечным и > 0, получено: {max_hours!r}")
+        if isinstance(init_max_hours, bool) or not math.isfinite(init_max_hours) or init_max_hours <= 0.0:
+            raise ValueError(
+                f"Параметр init_max_hours должен быть конечным и > 0, получено: {init_max_hours!r}"
+            )
         root = Path(out_dir)
         datasets = [self.code_dataset_slug, *shard_dataset_slugs]
+        eval_datasets = list(datasets)
+        for extra_slug in (stage3_shard_slug, train_shard_slug):
+            if extra_slug is not None and extra_slug.strip() and extra_slug.strip() not in eval_datasets:
+                eval_datasets.append(extra_slug.strip())
         install_cell = _install_wheel_cell(_CODE_DATASET_SLUG)
 
         init_dir = self._write_gpu_kernel(
             root,
             _TRAIN_INIT_SLUG,
-            [install_cell, _train_worker_cell(_TRAIN_INIT_SLUG, shard_dataset_slugs, max_hours, True)],
+            [install_cell, _train_worker_cell(_TRAIN_INIT_SLUG, shard_dataset_slugs, init_max_hours, True)],
             dataset_sources=datasets,
             kernel_sources=[],
         )
@@ -701,8 +802,19 @@ class KagglePackageGenerator:
         eval_dir = self._write_gpu_kernel(
             root,
             _EVAL_SLUG,
-            [install_cell, _eval_worker_cell(shard_dataset_slugs)],
-            dataset_sources=datasets,
+            [
+                install_cell,
+                _eval_worker_cell(
+                    shard_dataset_slugs,
+                    eval_regime=eval_regime,
+                    stage3_shard_slug=stage3_shard_slug,
+                    stage3_n_segments=stage3_n_segments,
+                    stage3_seq_len=stage3_seq_len,
+                    train_shard_slug=train_shard_slug,
+                    train_events_relpath=train_events_relpath,
+                ),
+            ],
+            dataset_sources=eval_datasets,
             kernel_sources=[self._kernel_id(_TRAIN_A_SLUG), self._kernel_id(_TRAIN_B_SLUG)],
         )
         return {

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
-from collections.abc import Sequence
+import sys
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Literal
 
@@ -23,7 +24,7 @@ _REGIME_CHOICES: tuple[str, ...] = (
 def _resolve_clinical_rule(
     requested_rule: str,
     shard_dir: Path,
-) -> Literal["news2", "nightsignal"]:
+) -> Literal["news2", "nightsignal", "skip"]:
     """Выбирает клиническое правило сравнения; при ``auto`` учитывает ``dataset_id`` шарда."""
     if requested_rule == "news2":
         return "news2"
@@ -33,10 +34,20 @@ def _resolve_clinical_rule(
         raise ValueError(f"Неизвестное правило --clinical-rule={requested_rule!r}")
     manifest = json.loads((shard_dir / "manifest.json").read_text(encoding="utf-8"))
     dataset_id = str(manifest.get("dataset_id", ""))
+    # У психологических дневников (Wichers) нет витальных каналов NEWS2/NightSignal.
+    if dataset_id == "wichers_csd":
+        return "skip"
     # Для синтетики и Stanford COVID нет полного набора витальных каналов NEWS2.
     if dataset_id.startswith("synthetic") or dataset_id == "stanford_covid":
         return "nightsignal"
     return "news2"
+
+
+def _parse_optional_positive_float(raw: str) -> float | None:
+    """Разбирает числовой параметр CLI либо строку ``none`` для отключения ограничения."""
+    if raw.strip().lower() == "none":
+        return None
+    return float(raw)
 
 
 def _build_model_config(preset: str) -> object:
@@ -82,22 +93,24 @@ def _cmd_shard(args: argparse.Namespace) -> int:
         if args.input_dir is None:
             raise ValueError("Для несинтетического адаптера требуется указать --input-dir.")
         root = Path(args.input_dir)
-        registry: dict[str, DatasetAdapter] = {
-            "cinc2019": CinC2019Adapter(root),
-            "vitaldb": VitalDBAdapter(root),
-            "auricle": AuricleAdapter(root),
-            "stanford_covid": StanfordCovidAdapter(root),
-            "tolife_copd": TolifeCopdAdapter(root),
-            "perheart": PerHeartAdapter(root),
-            "my_seizure_gauge": MySeizureGaugeAdapter(root),
-            "big_ideas_glycemic": BigIdeasGlycemicAdapter(root),
-            "mimic_waveform": MIMICWaveformStreamAdapter(root),
-            "wearable_pretrain": WearablePretrainAdapter(root),
-            "wichers_csd": WichersCSDAdapter(root),
+        wearable_dataset_id = "wearable_pretrain" if args.dataset_id is None else args.dataset_id
+        # Ленивые фабрики предотвращают инстанцирование невыбранных адаптеров (и TypeError).
+        factories: dict[str, Callable[[], DatasetAdapter]] = {
+            "cinc2019": lambda: CinC2019Adapter(root),
+            "vitaldb": lambda: VitalDBAdapter(root),
+            "auricle": lambda: AuricleAdapter(root),
+            "stanford_covid": lambda: StanfordCovidAdapter(root),
+            "tolife_copd": lambda: TolifeCopdAdapter(root),
+            "perheart": lambda: PerHeartAdapter(root),
+            "my_seizure_gauge": lambda: MySeizureGaugeAdapter(root),
+            "big_ideas_glycemic": lambda: BigIdeasGlycemicAdapter(root),
+            "mimic_waveform": lambda: MIMICWaveformStreamAdapter(root),
+            "wearable_pretrain": lambda: WearablePretrainAdapter(root, dataset_id=wearable_dataset_id),
+            "wichers_csd": lambda: WichersCSDAdapter(root),
         }
-        if args.dataset not in registry:
-            raise ValueError(f"Неизвестный адаптер --dataset={args.dataset!r}. Доступны: {sorted(registry)}")
-        adapter = registry[args.dataset]
+        if args.dataset not in factories:
+            raise ValueError(f"Неизвестный адаптер --dataset={args.dataset!r}. Доступны: {sorted(factories)}")
+        adapter = factories[args.dataset]()
 
     out_dir = compile_adapter_to_shard(adapter, Path(args.out_dir), write_events=not args.no_events)
     print(f"Шард сохранён: {out_dir}")
@@ -160,6 +173,13 @@ def _cmd_train_session(args: argparse.Namespace) -> int:
         fisher_diags = stage3.fisher_diags
         for block, basis in zip(model.ettt_layers, stage3.svd_bases):
             block.install_gradient_svd_basis(basis.u1_init, basis.v1_init, basis.u2_init, basis.v2_init)
+        if args.beta_fisher == 0.0 and args.gamma_ewc == 0.0:
+            # Явное предупреждение предотвращает «тихое» отключение EWC после загрузки F0.
+            print(
+                "Предупреждение: указан --fisher-from, но beta_fisher=0.0 и gamma_ewc=0.0; "
+                "диагональ Фишера не будет влиять на шаги адаптации.",
+                file=sys.stderr,
+            )
 
     session_cfg = TrainSessionConfig(
         stage=args.stage,
@@ -168,12 +188,22 @@ def _cmd_train_session(args: argparse.Namespace) -> int:
         batch_size=args.batch_size,
         seq_len=args.seq_len,
         lr=args.lr,
+        weight_decay=args.weight_decay,
+        grad_clip_norm=args.grad_clip_norm,
         max_hours=args.max_hours,
         checkpoint_every=args.checkpoint_every,
+        mask_channel_prob=args.mask_channel_prob,
+        modality_dropout_p=args.modality_dropout_p,
+        lambda_vic=args.lambda_vic,
+        lambda_aux=args.lambda_aux,
         cal_len=args.cal_len,
         eval_len=args.eval_len,
         gap_steps=args.gap_steps,
         k_inner=args.k_inner,
+        beta_fisher=args.beta_fisher,
+        gamma_ewc=args.gamma_ewc,
+        max_frob_radius=args.max_frob_radius,
+        init_eta_cal=args.init_eta_cal,
     )
     readers = [TokenShardReader(Path(p)) for p in args.shard_dir]
     try:
@@ -247,6 +277,26 @@ def _cmd_eval_benchmark(args: argparse.Namespace) -> int:
     for block, basis in zip(model.ettt_layers, stage3.svd_bases):
         block.install_gradient_svd_basis(basis.u1_init, basis.v1_init, basis.u2_init, basis.v2_init)
 
+    has_jepa_ckpt = args.jepa_only_checkpoint is not None
+    has_jepa_s3 = args.jepa_only_stage3 is not None
+    if has_jepa_ckpt != has_jepa_s3:
+        raise ValueError(
+            "Для абляции jepa_only_ettt необходимо указать оба флага: "
+            "--jepa-only-checkpoint и --jepa-only-stage3."
+        )
+    jepa_only_model: MedAITTTModel | None = None
+    jepa_only_stage3 = None
+    if has_jepa_ckpt and has_jepa_s3:
+        jepa_only_model = _load_model_from_checkpoint(Path(args.jepa_only_checkpoint), args.preset)
+        assert isinstance(jepa_only_model, MedAITTTModel)
+        jepa_only_stage3 = load_stage3_artifacts(
+            Path(args.jepa_only_stage3),
+            map_location="cpu",
+            expected_fingerprint=jepa_only_model.cfg.fingerprint(),
+        )
+        for block, basis in zip(jepa_only_model.ettt_layers, jepa_only_stage3.svd_bases):
+            block.install_gradient_svd_basis(basis.u1_init, basis.v1_init, basis.u2_init, basis.v2_init)
+
     if args.regime not in REGIME_PRESETS:
         raise ValueError(f"Неизвестный пресет режима: {args.regime!r}")
     preset = REGIME_PRESETS[args.regime]
@@ -256,6 +306,8 @@ def _cmd_eval_benchmark(args: argparse.Namespace) -> int:
         model=model,
         stage3=stage3,
         preset=preset,
+        jepa_only_model=jepa_only_model,
+        jepa_only_stage3=jepa_only_stage3,
         train_shard_dir=Path(args.train_shard_dir) if args.train_shard_dir else None,
         train_events_path=Path(args.train_events) if args.train_events else None,
         clinical_rule=clinical_rule,
@@ -326,6 +378,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_shard = sub.add_parser("shard", help="Компилирует датасет или синтетику в ShardFormat v1.")
     p_shard.add_argument("--synthetic", action="store_true", help="Использовать SyntheticBifurcationAdapter.")
     p_shard.add_argument("--dataset", default="synthetic_bifurcation", help="Идентификатор адаптера датасета.")
+    p_shard.add_argument(
+        "--dataset-id",
+        default=None,
+        help="Явный dataset_id для универсального адаптера wearable_pretrain (по умолчанию 'wearable_pretrain').",
+    )
     p_shard.add_argument("--input-dir", default=None, help="Путь к исходному датасету (не нужен для --synthetic).")
     p_shard.add_argument("--out-dir", required=True, help="Целевая директория шарда.")
     p_shard.add_argument("--n-subjects", type=int, default=20)
@@ -350,6 +407,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_train.add_argument("--gap-steps", type=int, default=4)
     p_train.add_argument("--k-inner", type=int, default=2)
     p_train.add_argument("--lr", type=float, default=3e-4)
+    p_train.add_argument("--weight-decay", type=float, default=1e-2)
+    p_train.add_argument("--grad-clip-norm", type=float, default=1.0)
+    p_train.add_argument("--mask-channel-prob", type=float, default=0.3)
+    p_train.add_argument("--modality-dropout-p", type=float, default=0.5)
+    p_train.add_argument("--lambda-vic", type=float, default=1.0)
+    p_train.add_argument("--lambda-aux", type=float, default=0.5)
+    p_train.add_argument("--beta-fisher", type=float, default=0.0)
+    p_train.add_argument("--gamma-ewc", type=float, default=0.0)
+    p_train.add_argument("--max-frob-radius", type=_parse_optional_positive_float, default=1.0)
+    p_train.add_argument("--init-eta-cal", type=float, default=0.05)
     p_train.add_argument("--seed", type=int, default=42)
     p_train.add_argument("--max-hours", type=float, default=10.75)
     p_train.add_argument("--checkpoint-every", type=int, default=2)
@@ -376,6 +443,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--events", default=None)
     p_eval.add_argument("--checkpoint", required=True)
     p_eval.add_argument("--stage3", required=True)
+    p_eval.add_argument("--jepa-only-checkpoint", default=None)
+    p_eval.add_argument("--jepa-only-stage3", default=None)
     p_eval.add_argument("--out-dir", required=True)
     p_eval.add_argument("--preset", choices=("tiny", "base_12m"), default="tiny")
     p_eval.add_argument("--regime", choices=_REGIME_CHOICES, default="intraop_fast")

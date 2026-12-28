@@ -55,6 +55,7 @@ jobs:
       INPUT_EXECUTE: ${{ github.event.inputs.execute }}
       VAR_AUTOPILOT_EXECUTE: ${{ vars.AUTOPILOT_EXECUTE }}
       VAR_SHARD_SLUGS: ${{ vars.MEDAITTT_SHARD_SLUGS }}
+      KAGGLE_PKG_DIR: ${{ runner.temp }}/kaggle-pkg
     steps:
       - name: Checkout repository code
         uses: actions/checkout@v4
@@ -128,9 +129,9 @@ jobs:
             done
           fi
           python -m build --wheel --outdir code/dist code
-          medaittt kaggle-make --username "${KAGGLE_USERNAME}" --out-dir state/kaggle-pkg --wheel code/dist/*.whl "${SHARD_ARGS[@]}"
+          medaittt kaggle-make --username "${KAGGLE_USERNAME}" --out-dir "${KAGGLE_PKG_DIR}" --wheel code/dist/*.whl "${SHARD_ARGS[@]}"
           if [ "${EFFECTIVE_EXECUTE}" = "true" ]; then
-            kaggle datasets version -p state/kaggle-pkg/code-dataset -m "Automated wheel deploy" || kaggle datasets create -p state/kaggle-pkg/code-dataset
+            kaggle datasets version -p "${KAGGLE_PKG_DIR}/code-dataset" -m "Automated wheel deploy" || kaggle datasets create -p "${KAGGLE_PKG_DIR}/code-dataset"
           else
             echo "dry_run: пропуск kaggle datasets version/create"
           fi
@@ -156,7 +157,7 @@ jobs:
           fi
           STEP_JSON="$(medaittt autopilot-step \
             --state state/state.json \
-            --kernels-dir state/kaggle-pkg/kernels \
+            --kernels-dir "${KAGGLE_PKG_DIR}/kernels" \
             --username "${KAGGLE_USERNAME}" \
             --action "${ACTION}" \
             "${EXECUTE_ARGS[@]}" \
@@ -203,12 +204,17 @@ jobs:
           if [ ! -d .git ]; then
             exit 0
           fi
-          if [ -z "$(git status --porcelain)" ]; then
-            exit 0
-          fi
           git config user.name "medaittt-autopilot"
           git config user.email "autopilot@users.noreply.github.com"
-          git add -A
+          if [ -f state.json ]; then
+            git add -- state.json
+          fi
+          if [ -f session_plan.json ]; then
+            git add -- session_plan.json
+          fi
+          if [ -z "$(git diff --cached --name-only)" ]; then
+            exit 0
+          fi
           git commit -m "chore(autopilot): update state.json"
           AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)"
           git -c "http.extraheader=${AUTH_HEADER}" push origin HEAD:autopilot-state

@@ -125,9 +125,13 @@ def test_ping_pong_topology_and_no_secrets_no_bom(tmp_path: Path) -> None:
         assert "meduser/medaittt-code" in meta["dataset_sources"]
         assert "meduser/medaittt-shard-tier0" in meta["dataset_sources"]
 
-    # Проверяем продакшен-флаги base_12m и маркер DEFAULT_MAX_HOURS в ноутбуке воркера.
+    # Проверяем продакшен-флаги base_12m, 30-мин smoke-бюджет init и DEFAULT_MAX_HOURS.
+    nb_init_text = (kernels["medaittt-train-init"] / "medaittt-train-init.ipynb").read_text(encoding="utf-8")
     nb_a_text = (kernels["medaittt-train-a"] / "medaittt-train-a.ipynb").read_text(encoding="utf-8")
+    nb_b_text = (kernels["medaittt-train-b"] / "medaittt-train-b.ipynb").read_text(encoding="utf-8")
+    assert "DEFAULT_MAX_HOURS = 0.5000" in nb_init_text
     assert "DEFAULT_MAX_HOURS = 10.7500" in nb_a_text
+    assert "DEFAULT_MAX_HOURS = 10.7500" in nb_b_text
     assert "'--batch-size', '4'" in nb_a_text
     assert "'--seq-len', '1024'" in nb_a_text
     assert "'--checkpoint-every', '100'" in nb_a_text
@@ -610,6 +614,12 @@ def test_cli_lazy_imports_and_workflow_injection_safety() -> None:
     # Проверяем, что state_checkout не сохраняет extraheader и не дублирует AUTHORIZATION при push.
     state_block = wf_text.split("Checkout existing autopilot-state branch", 1)[1].split("- name:", 1)[0]
     assert "persist-credentials: false" in state_block
+    # Проверяем, что kaggle-pkg генерируется вне state/ и state-ветка не использует git add -A.
+    assert "runner.temp" in wf_text
+    assert "state/kaggle-pkg" not in wf_text
+    assert "git add -A" not in wf_text
+    assert "git add -- state.json" in wf_text
+    assert "git add -- session_plan.json" in wf_text
 
     # Проверяем, что ни один run:-блок не интерполирует github.event.inputs напрямую.
     in_run_block = False
@@ -747,3 +757,363 @@ def test_autopilot_stale_session_cleanup_quota_deduction_and_continue_slot(tmp_p
     assert cont_res.state.active_slot == "medaittt-train-b"
     assert cont_res.state.next_slot == "medaittt-train-a"
     assert cont_res.state.issue_opened_for_ts is None
+
+
+def test_cli_shard_lazy_factories_and_dataset_id_in_process(tmp_path: Path) -> None:
+    """[C1] In-process проверка ``main(["shard", ...])`` для ``cinc2019`` и ``wearable_pretrain``."""
+    from medaittt.cli import main as cli_main
+
+    cinc_in = tmp_path / "cinc_raw"
+    cinc_in.mkdir()
+    (cinc_in / "p00001.psv").write_text(
+        "HR|O2Sat|Temp|SBP|MAP|DBP|Resp|ICULOS|SepsisLabel\n"
+        "72|98|36.8|120|85|70|14|1|0\n"
+        "80|97|37.0|118|84|69|16|2|0\n",
+        encoding="utf-8",
+    )
+    cinc_out = tmp_path / "cinc_shard"
+    assert cli_main(["shard", "--dataset", "cinc2019", "--input-dir", str(cinc_in), "--out-dir", str(cinc_out)]) == 0
+    cinc_manifest = json.loads((cinc_out / "manifest.json").read_text(encoding="utf-8"))
+    assert cinc_manifest["dataset_id"] == "cinc2019"
+
+    wear_in = tmp_path / "wear_raw"
+    wear_in.mkdir()
+    (wear_in / "w01.csv").write_text(
+        "t_sec,HR,EDA,TEMP\n"
+        "0,70,0.5,33.1\n"
+        "60,72,0.6,33.2\n",
+        encoding="utf-8",
+    )
+    wear_default_out = tmp_path / "wear_default_shard"
+    assert (
+        cli_main(["shard", "--dataset", "wearable_pretrain", "--input-dir", str(wear_in), "--out-dir", str(wear_default_out)])
+        == 0
+    )
+    assert json.loads((wear_default_out / "manifest.json").read_text(encoding="utf-8"))["dataset_id"] == "wearable_pretrain"
+
+    wear_custom_out = tmp_path / "wear_custom_shard"
+    assert (
+        cli_main(
+            [
+                "shard",
+                "--dataset",
+                "wearable_pretrain",
+                "--dataset-id",
+                "wildppg",
+                "--input-dir",
+                str(wear_in),
+                "--out-dir",
+                str(wear_custom_out),
+            ]
+        )
+        == 0
+    )
+    assert json.loads((wear_custom_out / "manifest.json").read_text(encoding="utf-8"))["dataset_id"] == "wildppg"
+
+
+def test_parse_kernel_status_strips_enum_prefix_and_mid_session_spike_and_dry_run_quota(
+    tmp_path: Path,
+) -> None:
+    """[I1][I5][I6] Проверяет префикс ``KernelWorkerStatus.``, всплеск в хвосте и квоту в ``dry_run``."""
+    from medaittt.kaggle.autopilot import _parse_kernel_status
+
+    assert _parse_kernel_status("KernelWorkerStatus.COMPLETE") == "complete"
+    assert _parse_kernel_status('tester/medaittt-train-a has status "KernelWorkerStatus.RUNNING"') == "running"
+    assert _parse_kernel_status(json.dumps({"status": "KernelWorkerStatus.ERROR"})) == "error"
+
+    kernels_dir = _make_fake_kaggle_dir(tmp_path)
+
+    # [I5b] В dry_run=True elapsed_sec не должен списывать remaining_gpu_hours.
+    dry_state_path = tmp_path / "dry_quota_state.json"
+    write_json_utf8_no_bom(
+        dry_state_path,
+        AutopilotState(
+            status="RUNNING",
+            active_slot="medaittt-train-a",
+            next_slot="medaittt-train-b",
+            remaining_gpu_hours=20.0,
+            last_loss=1.0,
+            expected_fingerprint="fp_ok",
+        ).to_dict(),
+    )
+
+    def dry_elapsed_cli(cmd: list[str]) -> str:
+        if cmd[:3] == ["kaggle", "kernels", "status"]:
+            return 'tester/medaittt-train-a has status "KernelWorkerStatus.COMPLETE"'
+        if cmd[:3] == ["kaggle", "kernels", "output"]:
+            out_dir = Path(cmd[cmd.index("-p") + 1])
+            write_json_utf8_no_bom(
+                out_dir / "session.json",
+                {
+                    "status": "time_budget_reached",
+                    "stage": 1,
+                    "global_step": 10,
+                    "total_steps": 100,
+                    "last_loss": 0.9,
+                    "elapsed_sec": 18000.0,
+                    "config_fingerprint": "fp_ok",
+                },
+            )
+            return "ok"
+        raise AssertionError(f"В dry_run push запрещён: {cmd}")
+
+    dry_res = AutopilotOrchestrator(
+        state_path=dry_state_path,
+        kernels_dir=kernels_dir,
+        kaggle_username="tester",
+        cli_runner=dry_elapsed_cli,
+        dry_run=True,
+        work_download_dir=tmp_path / "dl_dry_quota",
+    ).step()
+    assert dry_res.action == "dry_run_push"
+    assert dry_res.state.remaining_gpu_hours == pytest.approx(20.0)
+
+    # [I6] Всплеск лосса на предпоследнем шаге (последний нормальный) обязан ставить паузу.
+    spike_state_path = tmp_path / "spike_state.json"
+    write_json_utf8_no_bom(
+        spike_state_path,
+        AutopilotState(
+            status="RUNNING",
+            active_slot="medaittt-train-a",
+            next_slot="medaittt-train-b",
+            remaining_gpu_hours=20.0,
+            last_loss=1.0,
+            expected_fingerprint="fp_ok",
+        ).to_dict(),
+    )
+
+    def spike_cli(cmd: list[str]) -> str:
+        if cmd[:3] == ["kaggle", "kernels", "status"]:
+            return 'tester/medaittt-train-a has status "KernelWorkerStatus.COMPLETE"'
+        if cmd[:3] == ["kaggle", "kernels", "output"]:
+            out_dir = Path(cmd[cmd.index("-p") + 1])
+            _write_session_json(out_dir, last_loss=1.0, config_fingerprint="fp_ok")
+            losses = [1.0, 1.0, 1.0, 1.0, 20.0, 1.0]
+            (out_dir / "metrics.jsonl").write_text(
+                "\n".join(json.dumps({"loss": val}) for val in losses) + "\n",
+                encoding="utf-8",
+            )
+            return "ok"
+        raise AssertionError(f"Не должен выполняться push при всплеске лосса: {cmd}")
+
+    spike_res = AutopilotOrchestrator(
+        state_path=spike_state_path,
+        kernels_dir=kernels_dir,
+        kaggle_username="tester",
+        cli_runner=spike_cli,
+        dry_run=False,
+        work_download_dir=tmp_path / "dl_spike",
+    ).step()
+    assert spike_res.state.status == "PAUSED_NEEDS_HUMAN"
+    assert spike_res.state.issue_payload is not None
+    assert spike_res.state.issue_payload["reason"] == "loss_spike"
+
+
+def test_eval_worker_explicit_params_and_max_hours_finite_guard(tmp_path: Path) -> None:
+    """[I2][I8][Minor #1] Проверяет явные параметры eval-ядра и защиту ``math.isfinite``."""
+    import ast
+    from medaittt.kaggle.generator import update_kernel_max_hours
+
+    gen = KagglePackageGenerator("meduser")
+    # При нескольких шардах без stage3_shard_slug -> ValueError.
+    with pytest.raises(ValueError, match="stage3_shard_slug"):
+        gen.generate_ping_pong_kernels(
+            tmp_path / "bad_multi",
+            shard_dataset_slugs=["meduser/tier0", "meduser/cinc2019"],
+        )
+    # Некорректные нечисловые бюджеты -> ValueError.
+    for bad_hours in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="конечным"):
+            gen.generate_ping_pong_kernels(
+                tmp_path / "bad_hours",
+                shard_dataset_slugs=["meduser/tier0"],
+                max_hours=bad_hours,
+            )
+        with pytest.raises(ValueError, match="конечным"):
+            gen.generate_ping_pong_kernels(
+                tmp_path / "bad_init_hours",
+                shard_dataset_slugs=["meduser/tier0"],
+                init_max_hours=bad_hours,
+            )
+    with pytest.raises(ValueError, match="train_shard_slug"):
+        gen.generate_ping_pong_kernels(
+            tmp_path / "bad_events",
+            shard_dataset_slugs=["meduser/tier0"],
+            train_events_relpath="events.parquet",
+        )
+    with pytest.raises(ValueError, match="train_events_relpath"):
+        gen.generate_ping_pong_kernels(
+            tmp_path / "bad_rel",
+            shard_dataset_slugs=["meduser/tier0"],
+            train_shard_slug="meduser/clinic-a",
+            train_events_relpath="../events.parquet",
+        )
+
+    kernels = gen.generate_ping_pong_kernels(
+        tmp_path / "good_multi",
+        shard_dataset_slugs=["meduser/tier0", "meduser/cinc2019"],
+        max_hours=10.75,
+        init_max_hours=0.5,
+        eval_regime="icu_hourly",
+        stage3_shard_slug="meduser/tier0",
+        stage3_n_segments=256,
+        stage3_seq_len=512,
+        train_shard_slug="meduser/clinic-a",
+        train_events_relpath="sub/events.parquet",
+    )
+    eval_meta = json.loads((kernels["medaittt-eval"] / "kernel-metadata.json").read_text(encoding="utf-8"))
+    assert "meduser/clinic-a" in eval_meta["dataset_sources"]
+    eval_nb = json.loads((kernels["medaittt-eval"] / "medaittt-eval.ipynb").read_text(encoding="utf-8"))
+    for cell in eval_nb["cells"]:
+        ast.parse("".join(cell["source"]))
+    eval_src = "".join(eval_nb["cells"][1]["source"])
+    assert "'/kaggle/input/tier0'" in eval_src
+    assert "'/kaggle/input/cinc2019'" in eval_src
+    assert "'--n-segments', '256'" in eval_src
+    assert "'--seq-len', '512'" in eval_src
+    assert "'--regime', 'icu_hourly'" in eval_src
+    assert "'--train-shard-dir'" in eval_src
+    assert "'--train-events'" in eval_src
+    assert "'sub/events.parquet'" in eval_src
+
+    for bad_hours in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="конечным"):
+            update_kernel_max_hours(kernels["medaittt-train-a"], bad_hours)
+
+
+def test_cli_train_session_forwards_hyperparams_and_warns_fisher(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """[I3] In-process проверка проброса 10 флагов и предупреждения о ``--fisher-from``."""
+    from medaittt.cli import main as cli_main
+    from medaittt.config import ModelConfig
+    from medaittt.model.backbone import MedAITTTModel
+    from medaittt.shards.io import TokenShardReader
+    from medaittt.train.sampler import DeterministicShardSampler
+    from medaittt.train.stages import (
+        TimeBudgetSessionRunner,
+        TrainSessionConfig,
+        run_stage3_calibration,
+        save_stage3_artifacts,
+    )
+
+    shard_dir = tmp_path / "synth_shard"
+    assert (
+        cli_main(
+            [
+                "shard",
+                "--synthetic",
+                "--out-dir",
+                str(shard_dir),
+                "--n-subjects",
+                "4",
+                "--n-tokens",
+                "40",
+                "--cal-tokens",
+                "12",
+                "--dt-sec",
+                "60",
+                "--seed",
+                "3",
+            ]
+        )
+        == 0
+    )
+    model = MedAITTTModel(ModelConfig.tiny())
+    with TokenShardReader(shard_dir) as reader:
+        val_sampler = DeterministicShardSampler([reader], split="pretrain_val", seq_len=16)
+        artifacts = run_stage3_calibration(model, val_sampler, n_segments=2, seed=5)
+    stage3_path = tmp_path / "stage3.pt"
+    save_stage3_artifacts(artifacts, stage3_path)
+
+    captured_cfgs: list[TrainSessionConfig] = []
+
+    def _fake_runner_init(
+        self: Any,
+        model: Any,
+        sampler: Any,
+        config: TrainSessionConfig,
+        work_dir: Path,
+        *,
+        device: Any = None,
+        fisher_diags: Any = None,
+    ) -> None:
+        captured_cfgs.append(config)
+        self.fisher_diags = fisher_diags
+
+    monkeypatch.setattr(TimeBudgetSessionRunner, "__init__", _fake_runner_init)
+    monkeypatch.setattr(TimeBudgetSessionRunner, "run", lambda self, max_steps=None: {"status": "ok"})
+
+    # 1. С --fisher-from и нулевыми beta_fisher/gamma_ewc должно быть предупреждение в stderr.
+    rc1 = cli_main(
+        [
+            "train-session",
+            "--shard-dir",
+            str(shard_dir),
+            "--work-dir",
+            str(tmp_path / "w1"),
+            "--preset",
+            "tiny",
+            "--stage",
+            "2",
+            "--fisher-from",
+            str(stage3_path),
+            "--cpu",
+        ]
+    )
+    assert rc1 == 0
+    err_text = capsys.readouterr().err
+    assert "beta_fisher=0.0" in err_text and "gamma_ewc=0.0" in err_text
+
+    # 2. Все 10 гиперпараметров пробрасываются в TrainSessionConfig без предупреждения.
+    rc2 = cli_main(
+        [
+            "train-session",
+            "--shard-dir",
+            str(shard_dir),
+            "--work-dir",
+            str(tmp_path / "w2"),
+            "--preset",
+            "tiny",
+            "--stage",
+            "2",
+            "--fisher-from",
+            str(stage3_path),
+            "--beta-fisher",
+            "0.5",
+            "--gamma-ewc",
+            "0.1",
+            "--max-frob-radius",
+            "none",
+            "--init-eta-cal",
+            "0.08",
+            "--lambda-vic",
+            "2.0",
+            "--lambda-aux",
+            "0.25",
+            "--mask-channel-prob",
+            "0.1",
+            "--modality-dropout-p",
+            "0.2",
+            "--weight-decay",
+            "0.05",
+            "--grad-clip-norm",
+            "0.5",
+            "--cpu",
+        ]
+    )
+    assert rc2 == 0
+    assert capsys.readouterr().err == ""
+    cfg = captured_cfgs[-1]
+    assert cfg.beta_fisher == pytest.approx(0.5)
+    assert cfg.gamma_ewc == pytest.approx(0.1)
+    assert cfg.max_frob_radius is None
+    assert cfg.init_eta_cal == pytest.approx(0.08)
+    assert cfg.lambda_vic == pytest.approx(2.0)
+    assert cfg.lambda_aux == pytest.approx(0.25)
+    assert cfg.mask_channel_prob == pytest.approx(0.1)
+    assert cfg.modality_dropout_p == pytest.approx(0.2)
+    assert cfg.weight_decay == pytest.approx(0.05)
+    assert cfg.grad_clip_norm == pytest.approx(0.5)

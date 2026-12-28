@@ -36,7 +36,7 @@
 | `medaittt train-session` | Сессия обучения Этапа 1 или 2 с атомарными чекпоинтами `checkpoint.pt`, `session.json`, `metrics.jsonl` |
 | `medaittt calibrate-stage3` | Калибровка Gradient-SVD базиса, диагонали Фишера `F0` и таблицы Engram (`stage3_artifacts.pt`) |
 | `medaittt eval-benchmark` | Бенчмарк 7 конфигураций §5.7, ранг-скан с `FLR`, выбор правила `--clinical-rule auto\|news2\|nightsignal` |
-| `medaittt kaggle-make` | Генерация `code-dataset`, CPU-ноутбуков шардинга и GPU Ping-Pong четвёрки без BOM и секретов |
+| `medaittt kaggle-make` | Генерация `code-dataset`, CPU-ноутбуков шардинга и GPU Ping-Pong четвёрки без BOM и секретов (`medaittt-train-init` — независимый 30-мин smoke-прогон сохранения/резюма перед циклом `train-a` ↔ `train-b`) |
 | `medaittt autopilot-step` | Один такт конечного автомата `AutopilotOrchestrator` (`dry_run` по умолчанию; `--execute` для `push`) |
 
 ## 3. Протокол датасетов (100% Open Access ядро)

@@ -866,3 +866,155 @@ def test_fix_round1_cal_end_valid_token_and_flr_no_fallback_robust_agg() -> None
     assert math.isclose(agg["flr_median"], 0.1, rel_tol=1e-12)
     assert math.isclose(agg["flr"], 0.1, rel_tol=1e-12)
     assert math.isclose(agg["flr_ratio_of_sums"], 1.5 / 5.0, rel_tol=1e-12)
+
+
+def test_wichers_csd_eval_auto_skips_vital_baselines_in_process(tmp_path: Path) -> None:
+    """``eval-benchmark --clinical-rule auto`` на ``wichers_csd`` явно пропускает витальные бейзлайны."""
+    from medaittt.cli import _resolve_clinical_rule, main as cli_main
+    from medaittt.train.stages import save_stage3_artifacts
+
+    shard_dir = tmp_path / "wichers_shard"
+    rng = np.random.default_rng(77)
+    t_sec = np.arange(8, dtype=np.float64) * 86400.0
+    x_num = rng.normal(3.0, 0.5, size=(8, NUM_CHANNELS)).astype(np.float32)
+    with TokenShardWriter(shard_dir, dataset_id="wichers_csd") as writer:
+        writer.append_subject("w_1", _make_structured_tokens(t_sec, x_num))
+        writer.finalize()
+    write_events_parquet(shard_dir / "events.parquet", [])
+
+    assert _resolve_clinical_rule("auto", shard_dir) == "skip"
+
+    model, stage3 = _build_tiny_model_and_stage3(seed=91)
+    ckpt_path = tmp_path / "ckpt.pt"
+    stage3_path = tmp_path / "stage3.pt"
+    torch.save(
+        {
+            "model_config_fingerprint": model.cfg.fingerprint(),
+            "model_state_dict": model.state_dict(),
+        },
+        ckpt_path,
+    )
+    save_stage3_artifacts(stage3, stage3_path)
+
+    out_dir = tmp_path / "eval_out"
+    rc = cli_main(
+        [
+            "eval-benchmark",
+            "--shard-dir",
+            str(shard_dir),
+            "--checkpoint",
+            str(ckpt_path),
+            "--stage3",
+            str(stage3_path),
+            "--out-dir",
+            str(out_dir),
+            "--preset",
+            "tiny",
+            "--regime",
+            "chronic_daily",
+            "--clinical-rule",
+            "auto",
+            "--rank-scan",
+            "",
+            "--monitor-n-cal-steps",
+            "1",
+        ]
+    )
+    assert rc == 0
+    report = json.loads((out_dir / "benchmark_report.json").read_text(encoding="utf-8"))
+    assert report["configurations"]["clinical_rule"]["status"] == "skipped_no_vital_channels"
+    assert report["configurations"]["classical_csd_scheffer"]["status"] == "skipped_no_vital_channels"
+    assert report["configurations"]["full_medaittt"]["status"] == "ok"
+
+
+def test_cli_eval_benchmark_jepa_only_flags_in_process(tmp_path: Path) -> None:
+    """In-process проверка проброса ``--jepa-only-checkpoint`` и ``--jepa-only-stage3``."""
+    from medaittt.cli import main as cli_main
+    from medaittt.train.stages import save_stage3_artifacts
+
+    shard_dir = tmp_path / "cinc_shard"
+    rng = np.random.default_rng(88)
+    t_sec = np.arange(8, dtype=np.float64) * 3600.0
+    x_num = np.full((8, NUM_CHANNELS), 72.0, dtype=np.float32)
+    x_num[:, 1] = 98.0
+    x_num[:, 2] = 36.8
+    x_num[:, 3] = 120.0
+    x_num[:, 6] = 14.0
+    x_num[:, 0] += rng.normal(0.0, 0.5, size=8).astype(np.float32)
+    with TokenShardWriter(shard_dir, dataset_id="cinc2019") as writer:
+        writer.append_subject("c_1", _make_structured_tokens(t_sec, x_num))
+        writer.finalize()
+    write_events_parquet(shard_dir / "events.parquet", [])
+
+    model, stage3 = _build_tiny_model_and_stage3(seed=101)
+    jepa_model, jepa_stage3 = _build_tiny_model_and_stage3(seed=102)
+    ckpt_path = tmp_path / "ckpt.pt"
+    stage3_path = tmp_path / "stage3.pt"
+    jepa_ckpt_path = tmp_path / "jepa_ckpt.pt"
+    jepa_stage3_path = tmp_path / "jepa_stage3.pt"
+    for mod, s3, cp, sp in (
+        (model, stage3, ckpt_path, stage3_path),
+        (jepa_model, jepa_stage3, jepa_ckpt_path, jepa_stage3_path),
+    ):
+        torch.save(
+            {
+                "model_config_fingerprint": mod.cfg.fingerprint(),
+                "model_state_dict": mod.state_dict(),
+            },
+            cp,
+        )
+        save_stage3_artifacts(s3, sp)
+
+    # Непарный флаг обязан падать с явным ValueError.
+    with pytest.raises(ValueError, match="оба флага"):
+        cli_main(
+            [
+                "eval-benchmark",
+                "--shard-dir",
+                str(shard_dir),
+                "--checkpoint",
+                str(ckpt_path),
+                "--stage3",
+                str(stage3_path),
+                "--jepa-only-checkpoint",
+                str(jepa_ckpt_path),
+                "--out-dir",
+                str(tmp_path / "bad_eval"),
+                "--preset",
+                "tiny",
+                "--regime",
+                "icu_hourly",
+                "--rank-scan",
+                "",
+            ]
+        )
+
+    out_dir = tmp_path / "jepa_eval"
+    rc = cli_main(
+        [
+            "eval-benchmark",
+            "--shard-dir",
+            str(shard_dir),
+            "--checkpoint",
+            str(ckpt_path),
+            "--stage3",
+            str(stage3_path),
+            "--jepa-only-checkpoint",
+            str(jepa_ckpt_path),
+            "--jepa-only-stage3",
+            str(jepa_stage3_path),
+            "--out-dir",
+            str(out_dir),
+            "--preset",
+            "tiny",
+            "--regime",
+            "icu_hourly",
+            "--rank-scan",
+            "",
+            "--monitor-n-cal-steps",
+            "1",
+        ]
+    )
+    assert rc == 0
+    report = json.loads((out_dir / "benchmark_report.json").read_text(encoding="utf-8"))
+    assert report["configurations"]["jepa_only_ettt"]["status"] == "ok"
