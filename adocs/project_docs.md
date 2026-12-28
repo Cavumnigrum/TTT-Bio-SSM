@@ -26,7 +26,7 @@
   - `kaggle/` — `generator.py` (`KagglePackageGenerator`, `write_json_utf8_no_bom`, `assert_no_utf8_bom`, `wait_for_dataset_file_size`), `autopilot.py` (`AutopilotOrchestrator`, `QuotaPolicy`, `AutopilotState`).
 - `tests/` — 10 тестовых модулей `pytest` на CPU:
   - `test_config_and_shards.py`, `test_adapters.py`, `test_frontend_and_ssm.py`, `test_ettt_lora.py`, `test_backbone_and_closed_loop.py`, `test_train_stages.py`, `test_engram_and_csd.py`, `test_online_monitor.py`, `test_eval_and_baselines.py`, `test_kaggle_and_autopilot.py`.
-- `.github/workflows/autopilot.yml` — почасовой GitHub Actions workflow (`schedule` + `workflow_dispatch`: `step`, `deploy-code`, `continue`, `pause`) на изолированной ветке `autopilot-state` с явной установкой `kaggle` и `six`.
+- `.github/workflows/autopilot.yml` — почасовой GitHub Actions workflow (`schedule` + `workflow_dispatch`: `step`, `deploy-code`, `continue`, `pause`) на изолированной ветке `autopilot-state` с пересборкой `kernels/` на каждом тике в `${{ runner.temp }}/kaggle-pkg`, явной установкой `kaggle` и `six` и поддержкой переменных `AUTOPILOT_EXECUTE`, `MEDAITTT_SHARD_SLUGS`, `MEDAITTT_STAGE3_SHARD_SLUG`, `MEDAITTT_EVAL_SHARD_SLUG`, `MEDAITTT_EVAL_REGIME`, `MEDAITTT_TRAIN_STAGE`, `MEDAITTT_TRAIN_STEPS` (включая бесшовный переход Этап 1 → Этап 2 с `--init-from`).
 
 ### Команды CLI (`medaittt` / `python -m medaittt.cli`)
 
@@ -36,8 +36,8 @@
 | `medaittt train-session` | Сессия обучения Этапа 1 или 2 с атомарными чекпоинтами `checkpoint.pt`, `session.json`, `metrics.jsonl` |
 | `medaittt calibrate-stage3` | Калибровка Gradient-SVD базиса, диагонали Фишера `F0` и таблицы Engram (`stage3_artifacts.pt`) |
 | `medaittt eval-benchmark` | Бенчмарк 7 конфигураций §5.7, ранг-скан с `FLR`, выбор правила `--clinical-rule auto\|news2\|nightsignal` |
-| `medaittt kaggle-make` | Генерация `code-dataset`, CPU-ноутбуков шардинга и GPU Ping-Pong четвёрки без BOM и секретов (`medaittt-train-init` — независимый 30-мин smoke-прогон сохранения/резюма перед циклом `train-a` ↔ `train-b`) |
-| `medaittt autopilot-step` | Один такт конечного автомата `AutopilotOrchestrator` (`dry_run` по умолчанию; `--execute` для `push`) |
+| `medaittt kaggle-make` | Генерация `code-dataset`, CPU-ноутбуков шардинга и GPU Ping-Pong четвёрки для 0/1/2+ шардов без BOM и секретов (`--stage3-shard-slug`, `--eval-shard-slug`, `--eval-regime`, `--train-stage`, `--train-steps`; `medaittt-train-init` — независимый 30-мин smoke-прогон сохранения/резюма перед циклом `train-a` ↔ `train-b`) |
+| `medaittt autopilot-step` | Один такт конечного автомата `AutopilotOrchestrator` (`dry_run` по умолчанию; `--execute` для `push`; `--target-stage` для автоперехода Этап 1 → Этап 2) |
 
 ## 3. Протокол датасетов (100% Open Access ядро)
 

@@ -11,7 +11,7 @@ import re
 import shutil
 import time
 from collections.abc import Callable, Mapping, Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 UTF8_BOM: bytes = b"\xef\xbb\xbf"
@@ -339,28 +339,75 @@ meta = {{
 print('Shard compiled:', shard_dir)"""
 
 
+def _clean_slug_list(shard_dataset_slugs: Sequence[str]) -> list[str]:
+    """Очищает список slug'ов шардов и запрещает пустые или пробельные элементы."""
+    cleaned_slugs: list[str] = []
+    for raw_slug in shard_dataset_slugs:
+        cleaned = raw_slug.strip()
+        if not cleaned:
+            raise ValueError("Элементы shard_dataset_slugs не должны быть пустыми.")
+        cleaned_slugs.append(cleaned)
+    return cleaned_slugs
+
+
+def _validate_train_stage_and_steps(train_stage: int, train_steps: int) -> None:
+    """Проверяет допустимость этапа обучения (1 или 2) и положительного числа шагов."""
+    if isinstance(train_stage, bool) or train_stage not in (1, 2):
+        raise ValueError(f"Параметр train_stage должен быть 1 или 2, получено: {train_stage!r}")
+    if isinstance(train_steps, bool) or not isinstance(train_steps, int) or train_steps <= 0:
+        raise ValueError(f"Параметр train_steps должен быть int > 0, получено: {train_steps!r}")
+
+
 def _train_worker_cell(
     slot_slug: str,
     shard_dataset_slugs: Sequence[str],
     max_hours: float,
     is_init: bool,
+    *,
+    train_stage: int = 1,
+    train_steps: int = 10000,
 ) -> str:
-    """Возвращает код ячейки GPU-воркера с ``DEFAULT_MAX_HOURS`` и флагами ``base_12m``."""
-    shard_paths = [f"/kaggle/input/{slug.split('/')[-1]}" for slug in shard_dataset_slugs]
+    """Возвращает код ячейки GPU-воркера с ``DEFAULT_MAX_HOURS`` и поддержкой Этапа 1 → 2."""
+    _validate_train_stage_and_steps(train_stage, train_steps)
+    cleaned_slugs = _clean_slug_list(shard_dataset_slugs)
+    shard_paths = [f"/kaggle/input/{slug.split('/')[-1]}" for slug in cleaned_slugs]
     resume_block = (
         "# Стартовый слот не переносит старый чекпоинт из другого ядра.\n"
-        "resume_src = None"
+        "resume_src = None\n"
+        "init_from_args = []"
         if is_init
-        else """# Ищем самый свежий checkpoint.pt по global_step среди входов соседнего слота.
-candidates = []
+        else f"""# Ищем самый свежий чекпоинт текущего этапа либо стартуем Этап 2 из лучшего Этапа 1.
+target_stage = {train_stage}
+same_stage = []
+stage1_candidates = []
 for session_file in Path('/kaggle/input').rglob('session.json'):
     ckpt_file = session_file.parent / 'checkpoint.pt'
     if not ckpt_file.exists():
         continue
     info = json.loads(session_file.read_text(encoding='utf-8'))
-    candidates.append((int(info.get('global_step', -1)), session_file.parent))
-candidates.sort(key=lambda pair: pair[0], reverse=True)
-resume_src = candidates[0][1] if candidates else None"""
+    cand_stage = int(info.get('stage', 1))
+    cand_step = int(info.get('global_step', -1))
+    if cand_stage == target_stage:
+        same_stage.append((cand_step, session_file.parent))
+    elif cand_stage == 1:
+        stage1_candidates.append((cand_step, session_file.parent))
+same_stage.sort(key=lambda pair: pair[0], reverse=True)
+stage1_candidates.sort(key=lambda pair: pair[0], reverse=True)
+resume_src = same_stage[0][1] if same_stage else None
+init_from_args = []
+if resume_src is None and target_stage == 2 and stage1_candidates:
+    # Не копируем session.json Этапа 1 в work_dir, чтобы не вызвать CheckpointFingerprintMismatchError.
+    stage1_src = stage1_candidates[0][1]
+    init_from_args = ['--init-from', str(stage1_src / 'checkpoint.pt')]
+    print('Starting Stage 2 from Stage 1 checkpoint:', stage1_src / 'checkpoint.pt')"""
+    )
+    stage2_args_block = (
+        "    '--cal-len', '500',\n"
+        "    '--eval-len', '500',\n"
+        "    '--gap-steps', '12',\n"
+        "    '--k-inner', '3',\n"
+        if train_stage == 2
+        else ""
     )
     return f"""import json
 import shutil
@@ -398,11 +445,13 @@ cmd = [
     *shard_args,
     '--work-dir', str(work_dir),
     '--preset', 'base_12m',
+    '--stage', '{train_stage}',
     '--batch-size', '4',
     '--seq-len', '1024',
-    '--checkpoint-every', '100',
+{stage2_args_block}    '--checkpoint-every', '100',
     '--max-hours', str(effective_hours),
-    '--steps', '10000',
+    '--steps', '{train_steps}',
+    *init_from_args,
 ]
 print('Running slot {slot_slug}:', cmd)
 subprocess.check_call(cmd)"""
@@ -456,6 +505,7 @@ def _eval_worker_cell(
     *,
     eval_regime: str = "intraop_fast",
     stage3_shard_slug: str | None = None,
+    eval_shard_slug: str | None = None,
     stage3_n_segments: int = 10000,
     stage3_seq_len: int = 1024,
     train_shard_slug: str | None = None,
@@ -468,19 +518,53 @@ def _eval_worker_cell(
         raise ValueError(f"Параметр stage3_n_segments должен быть int > 0, получено: {stage3_n_segments!r}")
     if isinstance(stage3_seq_len, bool) or not isinstance(stage3_seq_len, int) or stage3_seq_len <= 0:
         raise ValueError(f"Параметр stage3_seq_len должен быть int > 0, получено: {stage3_seq_len!r}")
+
+    cleaned_slugs = _clean_slug_list(shard_dataset_slugs)
+
+    cleaned_train_slug: str | None = None
+    if train_shard_slug is not None:
+        cleaned_train_slug = train_shard_slug.strip()
+        if not cleaned_train_slug:
+            raise ValueError("Параметр train_shard_slug не должен быть пустым.")
+
+    cleaned_events_rel: str | None = None
     if train_events_relpath is not None:
-        if train_shard_slug is None:
+        if cleaned_train_slug is None:
             raise ValueError("Параметр train_events_relpath требует явного указания train_shard_slug.")
-        rel = Path(train_events_relpath)
-        if not train_events_relpath.strip() or rel.is_absolute() or ".." in rel.parts:
+        stripped_rel = train_events_relpath.strip()
+        rel = PurePosixPath(stripped_rel)
+        # Запрещаем Windows-разделители и диски, т.к. Path().is_absolute() на Linux их пропускает.
+        if (
+            not stripped_rel
+            or "\\" in stripped_rel
+            or ":" in stripped_rel
+            or rel.is_absolute()
+            or ".." in rel.parts
+        ):
             raise ValueError(f"Некорректный относительный путь train_events_relpath: {train_events_relpath!r}")
+        cleaned_events_rel = stripped_rel
+
+    cleaned_eval_slug: str | None = None
+    if eval_shard_slug is not None:
+        cleaned_eval_slug = eval_shard_slug.strip()
+        if not cleaned_eval_slug:
+            raise ValueError("Параметр eval_shard_slug не должен быть пустым.")
 
     if stage3_shard_slug is None:
-        if len(shard_dataset_slugs) == 1:
-            resolved_stage3_slug = shard_dataset_slugs[0]
+        if len(cleaned_slugs) == 0 and cleaned_eval_slug is None:
+            # В dry-run без шардов генерируем синтаксически валидный скрипт с явной ошибкой при запуске.
+            return (
+                "raise FileNotFoundError(\n"
+                "    'Не примонтирован ни один шард в /kaggle/input для calibrate-stage3 / eval-benchmark.'\n"
+                ")"
+            )
+        if len(cleaned_slugs) == 0 and cleaned_eval_slug is not None:
+            resolved_stage3_slug = cleaned_eval_slug
+        elif len(cleaned_slugs) == 1:
+            resolved_stage3_slug = cleaned_slugs[0]
         else:
             raise ValueError(
-                "При нескольких (или нулевых) shard_dataset_slugs требуется явно указать stage3_shard_slug."
+                "При нескольких shard_dataset_slugs требуется явно указать stage3_shard_slug."
             )
     else:
         resolved_stage3_slug = stage3_shard_slug.strip()
@@ -488,24 +572,28 @@ def _eval_worker_cell(
             raise ValueError("Параметр stage3_shard_slug не должен быть пустым.")
 
     stage3_root = f"/kaggle/input/{resolved_stage3_slug.split('/')[-1]}"
-    eval_candidates = [
-        slug
-        for slug in shard_dataset_slugs
-        if slug != resolved_stage3_slug and slug != train_shard_slug
-    ]
-    eval_root = (
-        f"/kaggle/input/{eval_candidates[0].split('/')[-1]}"
-        if eval_candidates
-        else stage3_root
-    )
+    if cleaned_eval_slug is not None:
+        eval_root = f"/kaggle/input/{cleaned_eval_slug.split('/')[-1]}"
+    else:
+        eval_candidates = [
+            slug
+            for slug in cleaned_slugs
+            if slug != resolved_stage3_slug and slug != cleaned_train_slug
+        ]
+        if len(eval_candidates) == 0:
+            eval_root = stage3_root
+        elif len(eval_candidates) == 1:
+            eval_root = f"/kaggle/input/{eval_candidates[0].split('/')[-1]}"
+        else:
+            raise ValueError(
+                "Найдено несколько кандидатов eval-шарда; укажите eval_shard_slug явно."
+            )
+
     train_block = ""
     train_args_block = ""
-    if train_shard_slug is not None:
-        cleaned_train_slug = train_shard_slug.strip()
-        if not cleaned_train_slug:
-            raise ValueError("Параметр train_shard_slug не должен быть пустым.")
+    if cleaned_train_slug is not None:
         train_root = f"/kaggle/input/{cleaned_train_slug.split('/')[-1]}"
-        resolved_events_rel = "events.parquet" if train_events_relpath is None else train_events_relpath
+        resolved_events_rel = "events.parquet" if cleaned_events_rel is None else cleaned_events_rel
         train_block = (
             f"train_shard_dir = _resolve_single_shard(Path({train_root!r}), 'train_ood')\n"
             f"train_events_path = train_shard_dir / {resolved_events_rel!r}\n"
@@ -533,16 +621,17 @@ def _resolve_single_shard(root_path: Path, label: str) -> Path:
             raise RuntimeError(f'В {{root_path}} найдено несколько шардов ({{label}}): {{[str(p.parent) for p in found]}}')
     raise FileNotFoundError(f'Не найден шард ({{label}}) в {{root_path}}')
 
+# Приоритет отдаём более позднему этапу (Этап 2 > Этап 1), затем большему global_step.
 candidates = []
 for session_file in Path('/kaggle/input').rglob('session.json'):
     ckpt_file = session_file.parent / 'checkpoint.pt'
     if ckpt_file.exists():
         info = json.loads(session_file.read_text(encoding='utf-8'))
-        candidates.append((int(info.get('global_step', -1)), ckpt_file))
+        candidates.append((int(info.get('stage', 1)), int(info.get('global_step', -1)), ckpt_file))
 if not candidates:
     raise FileNotFoundError('Не найден обученный checkpoint.pt для оценки.')
-candidates.sort(key=lambda pair: pair[0], reverse=True)
-ckpt_path = candidates[0][1]
+candidates.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
+ckpt_path = candidates[0][2]
 
 # Калибровка Этапа 3 привязана строго к stage3_shard_slug без перебора случайных папок.
 stage3_shard_dir = _resolve_single_shard(Path({stage3_root!r}), 'stage3')
@@ -735,8 +824,11 @@ class KagglePackageGenerator:
         max_hours: float = 10.75,
         *,
         init_max_hours: float = 0.5,
+        train_stage: int = 1,
+        train_steps: int = 10000,
         eval_regime: str = "intraop_fast",
         stage3_shard_slug: str | None = None,
+        eval_shard_slug: str | None = None,
         stage3_n_segments: int = 10000,
         stage3_seq_len: int = 1024,
         train_shard_slug: str | None = None,
@@ -754,8 +846,11 @@ class KagglePackageGenerator:
             shard_dataset_slugs: Список полных slug'ов датасетов шардов.
             max_hours: Целевой бюджет одной рабочей сессии обучения (``a``/``b``) в часах.
             init_max_hours: Бюджет независимого smoke-прогона ``medaittt-train-init`` в часах.
+            train_stage: Номер этапа обучения (``1`` или ``2``).
+            train_steps: Целевое число шагов ``--steps`` для тренировочного этапа.
             eval_regime: Имя пресета режима для ``eval-benchmark``.
             stage3_shard_slug: Явный slug шарда ``pretrain_val`` для ``calibrate-stage3``.
+            eval_shard_slug: Явный slug шарда оценки для ``eval-benchmark``.
             stage3_n_segments: Число валидационных сегментов калибровки Этапа 3.
             stage3_seq_len: Длина сегмента калибровки Этапа 3.
             train_shard_slug: Опциональный slug train-шарда для OOD LightGBM-бейзлайна.
@@ -770,10 +865,14 @@ class KagglePackageGenerator:
             raise ValueError(
                 f"Параметр init_max_hours должен быть конечным и > 0, получено: {init_max_hours!r}"
             )
+        _validate_train_stage_and_steps(train_stage, train_steps)
+        cleaned_slugs = _clean_slug_list(shard_dataset_slugs)
+        if eval_shard_slug is not None and not eval_shard_slug.strip():
+            raise ValueError("Параметр eval_shard_slug не должен быть пустым.")
         root = Path(out_dir)
-        datasets = [self.code_dataset_slug, *shard_dataset_slugs]
+        datasets = [self.code_dataset_slug, *cleaned_slugs]
         eval_datasets = list(datasets)
-        for extra_slug in (stage3_shard_slug, train_shard_slug):
+        for extra_slug in (stage3_shard_slug, eval_shard_slug, train_shard_slug):
             if extra_slug is not None and extra_slug.strip() and extra_slug.strip() not in eval_datasets:
                 eval_datasets.append(extra_slug.strip())
         install_cell = _install_wheel_cell(_CODE_DATASET_SLUG)
@@ -781,21 +880,51 @@ class KagglePackageGenerator:
         init_dir = self._write_gpu_kernel(
             root,
             _TRAIN_INIT_SLUG,
-            [install_cell, _train_worker_cell(_TRAIN_INIT_SLUG, shard_dataset_slugs, init_max_hours, True)],
+            [
+                install_cell,
+                _train_worker_cell(
+                    _TRAIN_INIT_SLUG,
+                    cleaned_slugs,
+                    init_max_hours,
+                    True,
+                    train_stage=train_stage,
+                    train_steps=train_steps,
+                ),
+            ],
             dataset_sources=datasets,
             kernel_sources=[],
         )
         train_a_dir = self._write_gpu_kernel(
             root,
             _TRAIN_A_SLUG,
-            [install_cell, _train_worker_cell(_TRAIN_A_SLUG, shard_dataset_slugs, max_hours, False)],
+            [
+                install_cell,
+                _train_worker_cell(
+                    _TRAIN_A_SLUG,
+                    cleaned_slugs,
+                    max_hours,
+                    False,
+                    train_stage=train_stage,
+                    train_steps=train_steps,
+                ),
+            ],
             dataset_sources=datasets,
             kernel_sources=[self._kernel_id(_TRAIN_B_SLUG)],
         )
         train_b_dir = self._write_gpu_kernel(
             root,
             _TRAIN_B_SLUG,
-            [install_cell, _train_worker_cell(_TRAIN_B_SLUG, shard_dataset_slugs, max_hours, False)],
+            [
+                install_cell,
+                _train_worker_cell(
+                    _TRAIN_B_SLUG,
+                    cleaned_slugs,
+                    max_hours,
+                    False,
+                    train_stage=train_stage,
+                    train_steps=train_steps,
+                ),
+            ],
             dataset_sources=datasets,
             kernel_sources=[self._kernel_id(_TRAIN_A_SLUG)],
         )
@@ -805,9 +934,10 @@ class KagglePackageGenerator:
             [
                 install_cell,
                 _eval_worker_cell(
-                    shard_dataset_slugs,
+                    cleaned_slugs,
                     eval_regime=eval_regime,
                     stage3_shard_slug=stage3_shard_slug,
+                    eval_shard_slug=eval_shard_slug,
                     stage3_n_segments=stage3_n_segments,
                     stage3_seq_len=stage3_seq_len,
                     train_shard_slug=train_shard_slug,

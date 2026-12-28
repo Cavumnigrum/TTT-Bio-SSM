@@ -387,9 +387,38 @@ class AutopilotOrchestrator:
             },
         )
         if not self.dry_run:
-            if (slot_dir / "kernel-metadata.json").is_file():
-                update_kernel_max_hours(slot_dir, hours)
+            if not (slot_dir / "kernel-metadata.json").is_file():
+                raise FileNotFoundError(
+                    f"Не найден kernel-metadata.json для слота {slot}: {slot_dir}"
+                )
+            update_kernel_max_hours(slot_dir, hours)
             self.cli_runner(push_cmd)
+
+    def _transition_to_stage(self, state: AutopilotState, target_stage: int) -> None:
+        """Переключает состояние автопилота на новый этап обучения со сбросом отпечатка."""
+        prev_stage = state.stage
+        # При завершённом предыдущем этапе чекпоинт лежит в выходе active_slot,
+        # поэтому запускаем противоположный слот, который видит его через kernel_sources.
+        if state.status == "COMPLETED":
+            state.next_slot = _opposite_slot(state.active_slot)
+        else:
+            state.next_slot = state.next_slot or _SLOT_A
+        state.stage = int(target_stage)
+        state.status = "IDLE"
+        state.global_step = 0
+        state.total_steps = 0
+        state.last_loss = None
+        state.expected_fingerprint = None
+        state.retry_count = 0
+        state.issue_payload = None
+        state.issue_opened_for_ts = None
+        state.last_decision = f"stage_transition:{prev_stage}->{target_stage}:{state.next_slot}"
+        self._record_event(
+            state,
+            "stage_transition",
+            f"Переход этапа {prev_stage} -> {target_stage}, следующий слот {state.next_slot}.",
+        )
+        self.save_state(state)
 
     def _pause_with_issue(
         self,
@@ -519,6 +548,7 @@ class AutopilotOrchestrator:
         planned_commands: list[list[str]],
         *,
         explicit_remaining_hours: bool,
+        target_stage: int | None = None,
     ) -> AutopilotStepResult:
         """Очищает кэш, скачивает лёгкие логи, списывает квоту и проверяет аномалии."""
         dl_dir = self.work_download_dir / state.active_slot
@@ -577,6 +607,9 @@ class AutopilotOrchestrator:
 
         if str(session.get("status", "")).lower() == "completed":
             state.status = "COMPLETED"
+            if target_stage is not None and target_stage != state.stage:
+                self._transition_to_stage(state, target_stage)
+                return self._launch_next_slot(state, state.next_slot or _SLOT_A, planned_commands)
             state.last_decision = "completed"
             self._record_event(state, "completed", f"global_step={state.global_step}")
             self.save_state(state)
@@ -596,6 +629,7 @@ class AutopilotOrchestrator:
         action: str = "step",
         remaining_gpu_hours: float | None = None,
         slot_override: str | None = None,
+        target_stage: int | None = None,
     ) -> AutopilotStepResult:
         """Выполняет один такт конечного автомата автопилота.
 
@@ -603,10 +637,13 @@ class AutopilotOrchestrator:
             action: Команда ``step``, ``continue``, ``pause`` или ``deploy-code``.
             remaining_gpu_hours: Опциональный актуальный остаток недельной GPU-квоты.
             slot_override: Явный выбор слота при ручном продолжении ``action="continue"``.
+            target_stage: Опциональный целевой этап обучения (``1`` или ``2``) для автоперехода.
 
         Returns:
             Структура ``AutopilotStepResult`` с новым состоянием и запланированными командами.
         """
+        if target_stage is not None and (isinstance(target_stage, bool) or target_stage not in (1, 2)):
+            raise ValueError(f"Параметр target_stage должен быть 1, 2 или None, получено: {target_stage!r}")
         state = self.load_state()
         explicit_remaining = remaining_gpu_hours is not None
         if explicit_remaining and remaining_gpu_hours is not None:
@@ -643,6 +680,13 @@ class AutopilotOrchestrator:
         elif action != "step":
             raise ValueError(f"Неизвестное действие автопилота: {action!r}")
 
+        if (
+            target_stage is not None
+            and target_stage != state.stage
+            and state.status in ("COMPLETED", "IDLE", "WAITING_QUOTA")
+        ):
+            self._transition_to_stage(state, target_stage)
+
         if state.status in ("PAUSED_NEEDS_HUMAN", "COMPLETED"):
             return AutopilotStepResult("noop", state, None, planned, f"Состояние {state.status}: действий нет.")
 
@@ -667,6 +711,7 @@ class AutopilotOrchestrator:
                     state,
                     planned,
                     explicit_remaining_hours=explicit_remaining,
+                    target_stage=target_stage,
                 )
             except (OSError, RuntimeError, subprocess.CalledProcessError, json.JSONDecodeError) as exc:
                 return self._handle_failure(state, str(exc), planned)

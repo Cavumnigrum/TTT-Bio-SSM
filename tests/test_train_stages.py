@@ -947,3 +947,46 @@ def test_resume_truncates_metrics_jsonl_without_duplicates(tmp_path: Path) -> No
         assert [row["global_step"] for row in rows] == [0, 1, 2, 3, 4, 5]
         assert rows[2]["loss"] != 99.0
         assert rows[3]["loss"] != 98.0
+
+
+def test_fingerprint_grad_clip_total_steps_none_and_stage3_len_guard(tmp_path: Path) -> None:
+    """Проверяет grad_clip_norm в fingerprint, total_steps=None и проверку len==2 в Stage3Artifacts."""
+    shard_dir = _build_synthetic_shard(tmp_path / "shard", n_subjects=4, n_tokens=48)
+    work_dir = tmp_path / "run_clip_fp"
+    base_cfg = TrainSessionConfig(
+        stage=1,
+        run_seed=51,
+        total_steps=4,
+        batch_size=2,
+        seq_len=24,
+        grad_clip_norm=1.0,
+        checkpoint_every=2,
+    )
+    with TokenShardReader(shard_dir) as reader:
+        sampler = DeterministicShardSampler([reader], split="pretrain_train", seq_len=24)
+        runner = TimeBudgetSessionRunner(MedAITTTModel(ModelConfig.tiny()), sampler, base_cfg, work_dir)
+        runner.run(max_steps=2)
+
+        # 1. Изменение grad_clip_norm меняет config_fingerprint -> CheckpointFingerprintMismatchError.
+        cfg_bad_clip = TrainSessionConfig(**{**base_cfg.__dict__, "grad_clip_norm": 0.5})
+        runner_bad = TimeBudgetSessionRunner(MedAITTTModel(ModelConfig.tiny()), sampler, cfg_bad_clip, work_dir)
+        with pytest.raises(CheckpointFingerprintMismatchError, match="Отказ резюма"):
+            runner_bad.run()
+
+        # 2. Битый total_steps=None вызывает CheckpointFingerprintMismatchError, а не TypeError.
+        ckpt = torch.load(runner.checkpoint_path, map_location="cpu", weights_only=True)
+        ckpt["total_steps"] = None
+        torch.save(ckpt, runner.checkpoint_path)
+        with pytest.raises(CheckpointFingerprintMismatchError, match="total_steps=-1"):
+            runner.load_checkpoint()
+
+        # 3. Некорректное число слоёв E-TTT в Stage3Artifacts вызывает ValueError.
+        val_sampler = DeterministicShardSampler([reader], split="pretrain_val", seq_len=24)
+        artifacts = run_stage3_calibration(MedAITTTModel(ModelConfig.tiny()), val_sampler, n_segments=2, seed=7)
+        s3_path = tmp_path / "stage3_bad.pt"
+        save_stage3_artifacts(artifacts, s3_path)
+        payload = torch.load(s3_path, map_location="cpu", weights_only=True)
+        payload["svd_bases"] = payload["svd_bases"][:1]
+        torch.save(payload, s3_path)
+        with pytest.raises(ValueError, match="ровно 2 слоя"):
+            load_stage3_artifacts(s3_path)

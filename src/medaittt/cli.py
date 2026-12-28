@@ -330,6 +330,16 @@ def _cmd_kaggle_make(args: argparse.Namespace) -> int:
         out_root / "kernels",
         shard_dataset_slugs=list(args.shard_slug),
         max_hours=args.max_hours,
+        init_max_hours=args.init_max_hours,
+        train_stage=args.train_stage,
+        train_steps=args.train_steps,
+        eval_regime=args.eval_regime,
+        stage3_shard_slug=args.stage3_shard_slug,
+        eval_shard_slug=args.eval_shard_slug,
+        stage3_n_segments=args.stage3_n_segments,
+        stage3_seq_len=args.stage3_seq_len,
+        train_shard_slug=args.train_shard_slug,
+        train_events_relpath=args.train_events_relpath,
     )
     print(f"Пакет Kaggle сгенерирован в: {out_root}")
     return 0
@@ -357,6 +367,7 @@ def _cmd_autopilot_step(args: argparse.Namespace) -> int:
         action=args.action,
         remaining_gpu_hours=args.remaining_hours,
         slot_override=args.slot,
+        target_stage=args.target_stage,
     )
     payload = {
         "action": result.action,
@@ -461,6 +472,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_kmake.add_argument("--wheel", default=None)
     p_kmake.add_argument("--shard-slug", action="append", default=[])
     p_kmake.add_argument("--max-hours", type=float, default=10.75)
+    p_kmake.add_argument("--init-max-hours", type=float, default=0.5)
+    p_kmake.add_argument("--train-stage", type=int, choices=(1, 2), default=1)
+    p_kmake.add_argument("--train-steps", type=int, default=10000)
+    p_kmake.add_argument("--eval-regime", choices=_REGIME_CHOICES, default="intraop_fast")
+    p_kmake.add_argument("--stage3-shard-slug", default=None)
+    p_kmake.add_argument("--eval-shard-slug", default=None)
+    p_kmake.add_argument("--stage3-n-segments", type=int, default=10000)
+    p_kmake.add_argument("--stage3-seq-len", type=int, default=1024)
+    p_kmake.add_argument("--train-shard-slug", default=None)
+    p_kmake.add_argument("--train-events-relpath", default=None)
     p_kmake.add_argument("--private-sharding", action="store_true")
     p_kmake.set_defaults(func=_cmd_kaggle_make)
 
@@ -471,6 +492,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument("--action", choices=("step", "continue", "pause", "deploy-code"), default="step")
     p_auto.add_argument("--remaining-hours", type=float, default=None)
     p_auto.add_argument("--slot", default=None, help="Явный выбор слота при continue.")
+    p_auto.add_argument("--target-stage", type=int, choices=(1, 2), default=None, help="Целевой этап для перехода 1 -> 2.")
     p_auto.add_argument("--execute", action="store_true", help="Отключает режим dry_run по умолчанию.")
     p_auto.add_argument("--wheel", default=None)
     p_auto.add_argument("--dataset-slug", default=None)

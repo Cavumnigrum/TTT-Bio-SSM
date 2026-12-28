@@ -478,7 +478,9 @@ def test_autopilot_anomalies_dry_run_and_transient_retry(tmp_path: Path) -> None
 
 
 def test_cli_end_to_end_smoke_cpu(tmp_path: Path) -> None:
-    """Сквозной smoke-test CLI: shard -> train-session -> calibrate-stage3 -> eval-benchmark."""
+    """Сквозной smoke-test CLI: --help (subprocess) + shard -> train-session -> calibrate-stage3 -> eval-benchmark."""
+    from medaittt.cli import main as cli_main
+
     py = sys.executable
     medaittt_bin = Path(py).parent / ("medaittt.exe" if sys.platform == "win32" else "medaittt")
     cli_entry = [str(medaittt_bin)] if medaittt_bin.is_file() else [py, "-m", "medaittt.cli"]
@@ -487,11 +489,22 @@ def test_cli_end_to_end_smoke_cpu(tmp_path: Path) -> None:
     stage3_path = tmp_path / "stage3_artifacts.pt"
     eval_dir = tmp_path / "eval"
 
+    # Проверяем реальный установленный бинарник CLI через лёгкий stdlib --help.
+    help_cmd = [*cli_entry, "--help"]
+    proc = subprocess.run(
+        help_cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert proc.returncode == 0, f"Команда завершилась с ошибкой {help_cmd}:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
     # При n_subjects=4 субъект synth_0002 детерминированно попадает в pretrain_val,
-    # а 64 токена по 60 с (3840 с) перекрывают skip+t_cal=2700 с режима intraop_fast.
-    commands = [
+    # а 20 токенов по 180 с (3600 с) перекрывают skip+t_cal=2700 с режима intraop_fast (окно 1200 с -> 7 точек).
+    in_process_cmds = [
         [
-            *cli_entry,
             "shard",
             "--synthetic",
             "--out-dir",
@@ -499,18 +512,15 @@ def test_cli_end_to_end_smoke_cpu(tmp_path: Path) -> None:
             "--n-subjects",
             "4",
             "--n-tokens",
-            "64",
-            "--cal-tokens",
             "20",
+            "--cal-tokens",
+            "10",
             "--dt-sec",
-            "60",
+            "180",
             "--seed",
             "7",
         ],
         [
-            py,
-            "-m",
-            "medaittt.cli",
             "train-session",
             "--shard-dir",
             str(shard_dir),
@@ -523,14 +533,11 @@ def test_cli_end_to_end_smoke_cpu(tmp_path: Path) -> None:
             "--batch-size",
             "2",
             "--seq-len",
-            "32",
+            "16",
             "--checkpoint-every",
             "2",
         ],
         [
-            py,
-            "-m",
-            "medaittt.cli",
             "calibrate-stage3",
             "--shard-dir",
             str(shard_dir),
@@ -543,10 +550,9 @@ def test_cli_end_to_end_smoke_cpu(tmp_path: Path) -> None:
             "--n-segments",
             "2",
             "--seq-len",
-            "32",
+            "16",
         ],
         [
-            *cli_entry,
             "eval-benchmark",
             "--shard-dir",
             str(shard_dir),
@@ -568,17 +574,8 @@ def test_cli_end_to_end_smoke_cpu(tmp_path: Path) -> None:
             "1",
         ],
     ]
-
-    for cmd in commands:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
-        assert proc.returncode == 0, f"Команда завершилась с ошибкой {cmd}:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    for argv in in_process_cmds:
+        assert cli_main(argv) == 0, f"Команда CLI вернула ненулевой код: {argv}"
 
     report_path = eval_dir / "benchmark_report.json"
     assert report_path.exists()
@@ -620,6 +617,13 @@ def test_cli_lazy_imports_and_workflow_injection_safety() -> None:
     assert "git add -A" not in wf_text
     assert "git add -- state.json" in wf_text
     assert "git add -- session_plan.json" in wf_text
+    assert "code/dist/*.whl" not in wf_text
+    assert "Prepare Kaggle package and optional wheel deploy" in wf_text
+    prep_block = wf_text.split("Prepare Kaggle package and optional wheel deploy", 1)[1].split("- name:", 1)[0]
+    assert "medaittt kaggle-make" in prep_block
+    assert "if: github.event_name" not in prep_block
+    assert "--stage3-shard-slug" in prep_block
+    assert "--target-stage" in wf_text
 
     # Проверяем, что ни один run:-блок не интерполирует github.event.inputs напрямую.
     in_run_block = False
@@ -1117,3 +1121,191 @@ def test_cli_train_session_forwards_hyperparams_and_warns_fisher(
     assert cfg.modality_dropout_p == pytest.approx(0.2)
     assert cfg.weight_decay == pytest.approx(0.05)
     assert cfg.grad_clip_norm == pytest.approx(0.5)
+
+
+def test_cli_kaggle_make_multi_shard_stage2_and_windows_path_guards(tmp_path: Path) -> None:
+    """Проверяет 0/1/2+ шардов в kaggle-make, переход 1->2, Windows-пути и пустой dataset-id."""
+    import ast
+    from medaittt.cli import main as cli_main
+
+    # 1. 0 шардов: генерация проходит, все ячейки валидны по синтаксису.
+    out_zero = tmp_path / "pkg_zero"
+    assert cli_main(["kaggle-make", "--username", "meduser", "--out-dir", str(out_zero)]) == 0
+    zero_eval_nb = json.loads((out_zero / "kernels" / "medaittt-eval" / "medaittt-eval.ipynb").read_text(encoding="utf-8"))
+    for cell in zero_eval_nb["cells"]:
+        ast.parse("".join(cell["source"]))
+    assert "FileNotFoundError" in "".join(zero_eval_nb["cells"][1]["source"])
+
+    # 2. 1 шард: работает без --stage3-shard-slug.
+    out_one = tmp_path / "pkg_one"
+    assert (
+        cli_main(
+            [
+                "kaggle-make",
+                "--username",
+                "meduser",
+                "--out-dir",
+                str(out_one),
+                "--shard-slug",
+                "meduser/tier0",
+            ]
+        )
+        == 0
+    )
+    one_eval_src = "".join(
+        json.loads((out_one / "kernels" / "medaittt-eval" / "medaittt-eval.ipynb").read_text(encoding="utf-8"))["cells"][1]["source"]
+    )
+    assert "'/kaggle/input/tier0'" in one_eval_src
+
+    # 3. 3 шарда с явными --stage3-shard-slug, --eval-shard-slug, --train-stage 2, --train-steps 5000.
+    out_multi = tmp_path / "pkg_multi"
+    assert (
+        cli_main(
+            [
+                "kaggle-make",
+                "--username",
+                "meduser",
+                "--out-dir",
+                str(out_multi),
+                "--shard-slug",
+                "meduser/tier0",
+                "--shard-slug",
+                "meduser/cinc2019",
+                "--shard-slug",
+                "meduser/stanford",
+                "--stage3-shard-slug",
+                "meduser/tier0",
+                "--eval-shard-slug",
+                "meduser/stanford",
+                "--eval-regime",
+                "wearable_5min",
+                "--train-stage",
+                "2",
+                "--train-steps",
+                "5000",
+            ]
+        )
+        == 0
+    )
+    multi_a_nb = json.loads((out_multi / "kernels" / "medaittt-train-a" / "medaittt-train-a.ipynb").read_text(encoding="utf-8"))
+    for cell in multi_a_nb["cells"]:
+        ast.parse("".join(cell["source"]))
+    multi_a_src = "".join(multi_a_nb["cells"][1]["source"])
+    assert "'--stage', '2'" in multi_a_src
+    assert "'--steps', '5000'" in multi_a_src
+    assert "'--cal-len', '500'" in multi_a_src
+    assert "'--init-from'" in multi_a_src
+
+    multi_eval_nb = json.loads((out_multi / "kernels" / "medaittt-eval" / "medaittt-eval.ipynb").read_text(encoding="utf-8"))
+    for cell in multi_eval_nb["cells"]:
+        ast.parse("".join(cell["source"]))
+    multi_eval_src = "".join(multi_eval_nb["cells"][1]["source"])
+    assert "'/kaggle/input/tier0'" in multi_eval_src
+    assert "'/kaggle/input/stanford'" in multi_eval_src
+    assert "'--regime', 'wearable_5min'" in multi_eval_src
+    assert "(int(info.get('stage', 1)), int(info.get('global_step', -1)), ckpt_file)" in multi_eval_src
+
+    # 4. Windows-пути в train_events_relpath и неоднозначность eval_shard_slug -> ValueError.
+    gen = KagglePackageGenerator("meduser")
+    for bad_rel in ("C:\\events.parquet", "sub\\events.parquet", "/abs/events.parquet", "../events.parquet"):
+        with pytest.raises(ValueError, match="train_events_relpath"):
+            gen.generate_ping_pong_kernels(
+                tmp_path / "bad_win",
+                shard_dataset_slugs=["meduser/tier0"],
+                train_shard_slug="meduser/clinic-a",
+                train_events_relpath=bad_rel,
+            )
+    with pytest.raises(ValueError, match="eval_shard_slug"):
+        gen.generate_ping_pong_kernels(
+            tmp_path / "ambig_eval",
+            shard_dataset_slugs=["meduser/tier0", "meduser/cinc", "meduser/stanford"],
+            stage3_shard_slug="meduser/tier0",
+        )
+    with pytest.raises(ValueError, match="пустыми"):
+        gen.generate_ping_pong_kernels(
+            tmp_path / "empty_slug",
+            shard_dataset_slugs=["meduser/tier0", "   "],
+        )
+
+    # 5. Пустой и пробельный --dataset-id для wearable_pretrain отклоняются.
+    wear_in = tmp_path / "wear_empty_id"
+    wear_in.mkdir()
+    for bad_id in ("", "   "):
+        with pytest.raises(ValueError, match="dataset_id"):
+            cli_main(
+                [
+                    "shard",
+                    "--dataset",
+                    "wearable_pretrain",
+                    "--dataset-id",
+                    bad_id,
+                    "--input-dir",
+                    str(wear_in),
+                    "--out-dir",
+                    str(tmp_path / "wear_bad_out"),
+                ]
+            )
+
+
+def test_autopilot_missing_metadata_and_stage1_to_stage2_transition(tmp_path: Path) -> None:
+    """Проверяет FileNotFoundError без kernel-metadata.json и автопереход COMPLETED(stage=1) -> stage=2."""
+    # 1. Отсутствие kernel-metadata.json в боевом режиме -> FileNotFoundError.
+    empty_kernels = tmp_path / "empty_kernels"
+    (empty_kernels / "medaittt-train-a").mkdir(parents=True)
+    missing_state_path = tmp_path / "missing_meta_state.json"
+    write_json_utf8_no_bom(
+        missing_state_path,
+        AutopilotState(status="IDLE", active_slot="medaittt-train-a", next_slot="medaittt-train-a").to_dict(),
+    )
+    with pytest.raises(FileNotFoundError, match="kernel-metadata.json"):
+        AutopilotOrchestrator(
+            state_path=missing_state_path,
+            kernels_dir=empty_kernels,
+            kaggle_username="tester",
+            cli_runner=lambda _cmd: "ok",
+            dry_run=False,
+        ).step(remaining_gpu_hours=20.0)
+
+    # 2. Переход COMPLETED (stage=1, active=train-a) -> target_stage=2 запускает противоположный train-b.
+    kernels_dir = _make_fake_kaggle_dir(tmp_path)
+    stage_state_path = tmp_path / "stage_state.json"
+    write_json_utf8_no_bom(
+        stage_state_path,
+        AutopilotState(
+            status="COMPLETED",
+            active_slot="medaittt-train-a",
+            next_slot="medaittt-train-a",
+            stage=1,
+            global_step=10000,
+            total_steps=10000,
+            last_loss=0.4,
+            expected_fingerprint="stage1_fp",
+            remaining_gpu_hours=22.0,
+        ).to_dict(),
+    )
+    pushed: list[str] = []
+
+    def push_cli(cmd: list[str]) -> str:
+        if cmd[:3] == ["kaggle", "kernels", "push"]:
+            pushed.append(Path(cmd[-1]).name)
+            return "pushed"
+        raise AssertionError(f"Неожиданная команда: {cmd}")
+
+    res = AutopilotOrchestrator(
+        state_path=stage_state_path,
+        kernels_dir=kernels_dir,
+        kaggle_username="tester",
+        cli_runner=push_cli,
+        dry_run=False,
+        work_download_dir=tmp_path / "dl_stage",
+    ).step(target_stage=2)
+
+    assert pushed == ["medaittt-train-b"]
+    assert res.state.status == "RUNNING"
+    assert res.state.stage == 2
+    assert res.state.active_slot == "medaittt-train-b"
+    assert res.state.next_slot == "medaittt-train-a"
+    assert res.state.global_step == 0
+    assert res.state.total_steps == 0
+    assert res.state.last_loss is None
+    assert res.state.expected_fingerprint is None

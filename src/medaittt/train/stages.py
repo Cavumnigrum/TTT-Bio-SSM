@@ -1002,11 +1002,16 @@ def _atomic_torch_save(payload: dict[str, Any], target_path: Path) -> None:
     """Атомарно записывает PyTorch-чекпоинт через ``.tmp`` + ``fsync`` + ``os.replace``."""
     target_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target_path.with_name(f"{target_path.name}.tmp")
-    with tmp_path.open("wb") as file_obj:
-        torch.save(payload, file_obj)
-        file_obj.flush()
-        os.fsync(file_obj.fileno())
-    os.replace(tmp_path, target_path)
+    try:
+        with tmp_path.open("wb") as file_obj:
+            torch.save(payload, file_obj)
+            file_obj.flush()
+            os.fsync(file_obj.fileno())
+        os.replace(tmp_path, target_path)
+    except BaseException:
+        # Не оставляем битый .tmp на диске при сбое записи или прерывании сессии.
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _atomic_write_json(payload: dict[str, Any], target_path: Path) -> None:
@@ -1014,11 +1019,15 @@ def _atomic_write_json(payload: dict[str, Any], target_path: Path) -> None:
     target_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target_path.with_name(f"{target_path.name}.tmp")
     text = json.dumps(payload, indent=2, ensure_ascii=False)
-    with tmp_path.open("w", encoding="utf-8", newline="\n") as file_obj:
-        file_obj.write(text)
-        file_obj.flush()
-        os.fsync(file_obj.fileno())
-    os.replace(tmp_path, target_path)
+    try:
+        with tmp_path.open("w", encoding="utf-8", newline="\n") as file_obj:
+            file_obj.write(text)
+            file_obj.flush()
+            os.fsync(file_obj.fileno())
+        os.replace(tmp_path, target_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _serialize_lora_state(state: LoRAFastState) -> dict[str, Any]:
@@ -1122,6 +1131,11 @@ def load_stage3_artifacts(
         for item in payload["svd_bases"]
     )
     fisher_diags = tuple(_deserialize_lora_state(item, target_device) for item in payload["fisher_diags"])
+    if len(bases) != 2 or len(fisher_diags) != 2:
+        raise ValueError(
+            f"Ожидается ровно 2 слоя E-TTT в Stage3Artifacts, получено: "
+            f"svd_bases={len(bases)}, fisher_diags={len(fisher_diags)}."
+        )
     engram_kappa = {int(rank): float(val) for rank, val in payload["engram_kappa_bits"].items()}
     anchor = _dict_to_batch(payload["anchor_segments"], target_device)
     return Stage3Artifacts(
@@ -1176,6 +1190,7 @@ def _compute_session_fingerprint(model_fingerprint: str, cfg: TrainSessionConfig
         "gap_steps": cfg.gap_steps,
         "lr": float(cfg.lr),
         "weight_decay": float(cfg.weight_decay),
+        "grad_clip_norm": float(cfg.grad_clip_norm),
         "k_inner": cfg.k_inner,
         "lambda_vic": float(cfg.lambda_vic),
         "lambda_aux": float(cfg.lambda_aux),
@@ -1271,7 +1286,8 @@ class TimeBudgetSessionRunner:
         """Жёстко сверяет отпечаток модели и ключевые поля сессии до любого шага оптимизатора."""
         ckpt_model_fp = str(ckpt.get("model_config_fingerprint", ""))
         ckpt_cfg_fp = str(ckpt.get("config_fingerprint", ""))
-        ckpt_total_steps = int(ckpt.get("total_steps", -1))
+        raw_ts = ckpt.get("total_steps")
+        ckpt_total_steps = -1 if raw_ts is None or isinstance(raw_ts, bool) else int(raw_ts)
         if (
             ckpt_model_fp != self.model_config_fingerprint
             or ckpt_total_steps != self.config.total_steps

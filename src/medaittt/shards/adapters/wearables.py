@@ -403,10 +403,10 @@ class WearablePretrainAdapter:
             dt_target_sec: Необязательный шаг биннинга в секундах.
             channel_allowlist: Разрешённые имена неинвазивных физиологических каналов.
         """
-        if not dataset_id:
+        if not isinstance(dataset_id, str) or not dataset_id.strip():
             raise ValueError("Параметр dataset_id не должен быть пустым.")
         self._root_dir = Path(root_dir)
-        self.dataset_id = dataset_id
+        self.dataset_id = dataset_id.strip()
         self.dt_target_sec = dt_target_sec
         self._channel_allowlist = channel_allowlist
 

@@ -25,6 +25,31 @@ on:
         required: false
         default: ""
         type: string
+      stage3_shard_slug:
+        description: "Slug шарда pretrain_val для calibrate-stage3 (опционально)"
+        required: false
+        default: ""
+        type: string
+      eval_shard_slug:
+        description: "Slug шарда оценки для eval-benchmark (опционально)"
+        required: false
+        default: ""
+        type: string
+      eval_regime:
+        description: "Пресет режима eval-benchmark (опционально)"
+        required: false
+        default: ""
+        type: string
+      train_stage:
+        description: "Этап обучения: 1 или 2 (опционально)"
+        required: false
+        default: ""
+        type: string
+      train_steps:
+        description: "Целевое число шагов обучения (опционально)"
+        required: false
+        default: ""
+        type: string
       execute:
         description: "Реально выполнять push на Kaggle (false = dry_run)"
         required: false
@@ -52,9 +77,19 @@ jobs:
       INPUT_ACTION: ${{ github.event.inputs.action }}
       INPUT_REMAINING_HOURS: ${{ github.event.inputs.remaining_hours }}
       INPUT_SHARD_SLUGS: ${{ github.event.inputs.shard_slugs }}
+      INPUT_STAGE3_SHARD_SLUG: ${{ github.event.inputs.stage3_shard_slug }}
+      INPUT_EVAL_SHARD_SLUG: ${{ github.event.inputs.eval_shard_slug }}
+      INPUT_EVAL_REGIME: ${{ github.event.inputs.eval_regime }}
+      INPUT_TRAIN_STAGE: ${{ github.event.inputs.train_stage }}
+      INPUT_TRAIN_STEPS: ${{ github.event.inputs.train_steps }}
       INPUT_EXECUTE: ${{ github.event.inputs.execute }}
       VAR_AUTOPILOT_EXECUTE: ${{ vars.AUTOPILOT_EXECUTE }}
       VAR_SHARD_SLUGS: ${{ vars.MEDAITTT_SHARD_SLUGS }}
+      VAR_STAGE3_SHARD_SLUG: ${{ vars.MEDAITTT_STAGE3_SHARD_SLUG }}
+      VAR_EVAL_SHARD_SLUG: ${{ vars.MEDAITTT_EVAL_SHARD_SLUG }}
+      VAR_EVAL_REGIME: ${{ vars.MEDAITTT_EVAL_REGIME }}
+      VAR_TRAIN_STAGE: ${{ vars.MEDAITTT_TRAIN_STAGE }}
+      VAR_TRAIN_STEPS: ${{ vars.MEDAITTT_TRAIN_STEPS }}
       KAGGLE_PKG_DIR: ${{ runner.temp }}/kaggle-pkg
     steps:
       - name: Checkout repository code
@@ -108,32 +143,88 @@ jobs:
           python -m pip install --no-cache-dir kaggle six build
           python -m pip install --no-cache-dir -e code --no-deps
 
-      - name: Build code wheel on deploy-code
-        if: github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'deploy-code'
+      - name: Prepare Kaggle package and optional wheel deploy
         shell: bash
         run: |
           set -euo pipefail
+          ACTION="${INPUT_ACTION:-step}"
           EFFECTIVE_EXECUTE="false"
           if [ "${VAR_AUTOPILOT_EXECUTE}" = "true" ] || [ "${INPUT_EXECUTE}" = "true" ]; then
             EFFECTIVE_EXECUTE="true"
           fi
+          if [ "${EFFECTIVE_EXECUTE}" = "true" ] && { [ -z "${KAGGLE_USERNAME}" ] || [ -z "${KAGGLE_KEY}" ]; }; then
+            echo "Для боевого запуска (--execute) необходимо задать секреты KAGGLE_USERNAME и KAGGLE_KEY." >&2
+            exit 1
+          fi
+          EFFECTIVE_USERNAME="${KAGGLE_USERNAME:-dryrun-user}"
           RAW_SLUGS="${INPUT_SHARD_SLUGS:-${VAR_SHARD_SLUGS}}"
+          SLUG_ARRAY=()
           SHARD_ARGS=()
           if [ -n "${RAW_SLUGS}" ]; then
-            IFS=',' read -r -a SLUG_ARRAY <<< "${RAW_SLUGS}"
-            for raw_slug in "${SLUG_ARRAY[@]}"; do
+            IFS=',' read -r -a RAW_ARRAY <<< "${RAW_SLUGS}"
+            for raw_slug in "${RAW_ARRAY[@]}"; do
               trimmed="$(printf '%s' "${raw_slug}" | xargs)"
               if [ -n "${trimmed}" ]; then
+                SLUG_ARRAY+=("${trimmed}")
                 SHARD_ARGS+=(--shard-slug "${trimmed}")
               fi
             done
           fi
-          python -m build --wheel --outdir code/dist code
-          medaittt kaggle-make --username "${KAGGLE_USERNAME}" --out-dir "${KAGGLE_PKG_DIR}" --wheel code/dist/*.whl "${SHARD_ARGS[@]}"
-          if [ "${EFFECTIVE_EXECUTE}" = "true" ]; then
-            kaggle datasets version -p "${KAGGLE_PKG_DIR}/code-dataset" -m "Automated wheel deploy" || kaggle datasets create -p "${KAGGLE_PKG_DIR}/code-dataset"
+          if [ "${EFFECTIVE_EXECUTE}" = "true" ] && { [ "${ACTION}" = "step" ] || [ "${ACTION}" = "continue" ]; } && [ "${#SLUG_ARRAY[@]}" -eq 0 ]; then
+            echo "Для запуска step/continue в боевом режиме задайте переменную MEDAITTT_SHARD_SLUGS." >&2
+            exit 1
+          fi
+
+          EXTRA_ARGS=()
+          EFFECTIVE_STAGE3_SLUG="${INPUT_STAGE3_SHARD_SLUG:-${VAR_STAGE3_SHARD_SLUG}}"
+          if [ -n "${EFFECTIVE_STAGE3_SLUG}" ]; then
+            EXTRA_ARGS+=(--stage3-shard-slug "${EFFECTIVE_STAGE3_SLUG}")
+          elif [ "${#SLUG_ARRAY[@]}" -ge 2 ]; then
+            # По умолчанию первым шардом в списке идёт Tier 0 для калибровки Этапа 3.
+            EXTRA_ARGS+=(--stage3-shard-slug "${SLUG_ARRAY[0]}")
+          fi
+          EFFECTIVE_EVAL_SLUG="${INPUT_EVAL_SHARD_SLUG:-${VAR_EVAL_SHARD_SLUG}}"
+          if [ -n "${EFFECTIVE_EVAL_SLUG}" ]; then
+            EXTRA_ARGS+=(--eval-shard-slug "${EFFECTIVE_EVAL_SLUG}")
+          fi
+          EFFECTIVE_EVAL_REGIME="${INPUT_EVAL_REGIME:-${VAR_EVAL_REGIME}}"
+          if [ -n "${EFFECTIVE_EVAL_REGIME}" ]; then
+            EXTRA_ARGS+=(--eval-regime "${EFFECTIVE_EVAL_REGIME}")
+          fi
+          EFFECTIVE_TRAIN_STAGE="${INPUT_TRAIN_STAGE:-${VAR_TRAIN_STAGE}}"
+          if [ -n "${EFFECTIVE_TRAIN_STAGE}" ]; then
+            EXTRA_ARGS+=(--train-stage "${EFFECTIVE_TRAIN_STAGE}")
+          fi
+          EFFECTIVE_TRAIN_STEPS="${INPUT_TRAIN_STEPS:-${VAR_TRAIN_STEPS}}"
+          if [ -n "${EFFECTIVE_TRAIN_STEPS}" ]; then
+            EXTRA_ARGS+=(--train-steps "${EFFECTIVE_TRAIN_STEPS}")
+          fi
+
+          if [ "${ACTION}" = "deploy-code" ]; then
+            python -m build --wheel --outdir code/dist code
+            WHEEL_PATH="$(ls code/dist/medaittt-*.whl | head -n 1)"
+            if [ -z "${WHEEL_PATH}" ]; then
+              echo "Не найден собранный wheel-файл medaittt-*.whl в code/dist." >&2
+              exit 1
+            fi
+            medaittt kaggle-make \
+              --username "${EFFECTIVE_USERNAME}" \
+              --out-dir "${KAGGLE_PKG_DIR}" \
+              --wheel "${WHEEL_PATH}" \
+              "${SHARD_ARGS[@]}" \
+              "${EXTRA_ARGS[@]}"
+            if [ "${EFFECTIVE_EXECUTE}" = "true" ]; then
+              kaggle datasets version -p "${KAGGLE_PKG_DIR}/code-dataset" -m "Automated wheel deploy" || kaggle datasets create -p "${KAGGLE_PKG_DIR}/code-dataset"
+            else
+              echo "dry_run: пропуск kaggle datasets version/create"
+            fi
           else
-            echo "dry_run: пропуск kaggle datasets version/create"
+            # На каждом часовом тике пересобираем stdlib-ноутбуки в runner.temp без сборки wheel.
+            medaittt kaggle-make \
+              --username "${EFFECTIVE_USERNAME}" \
+              --out-dir "${KAGGLE_PKG_DIR}" \
+              "${SHARD_ARGS[@]}" \
+              "${EXTRA_ARGS[@]}"
           fi
 
       - name: Run autopilot step
@@ -143,12 +234,20 @@ jobs:
           set -euo pipefail
           ACTION="${INPUT_ACTION:-step}"
           EXECUTE_ARGS=()
+          EFFECTIVE_EXECUTE="false"
           if [ "${VAR_AUTOPILOT_EXECUTE}" = "true" ] || [ "${INPUT_EXECUTE}" = "true" ]; then
+            EFFECTIVE_EXECUTE="true"
             EXECUTE_ARGS=(--execute)
           fi
+          EFFECTIVE_USERNAME="${KAGGLE_USERNAME:-dryrun-user}"
           REM_ARGS=()
           if [ -n "${INPUT_REMAINING_HOURS}" ]; then
             REM_ARGS=(--remaining-hours "${INPUT_REMAINING_HOURS}")
+          fi
+          STAGE_ARGS=()
+          EFFECTIVE_TRAIN_STAGE="${INPUT_TRAIN_STAGE:-${VAR_TRAIN_STAGE}}"
+          if [ -n "${EFFECTIVE_TRAIN_STAGE}" ]; then
+            STAGE_ARGS=(--target-stage "${EFFECTIVE_TRAIN_STAGE}")
           fi
           WHEEL_ARGS=()
           if [ "${ACTION}" = "deploy-code" ]; then
@@ -158,10 +257,11 @@ jobs:
           STEP_JSON="$(medaittt autopilot-step \
             --state state/state.json \
             --kernels-dir "${KAGGLE_PKG_DIR}/kernels" \
-            --username "${KAGGLE_USERNAME}" \
+            --username "${EFFECTIVE_USERNAME}" \
             --action "${ACTION}" \
             "${EXECUTE_ARGS[@]}" \
             "${REM_ARGS[@]}" \
+            "${STAGE_ARGS[@]}" \
             "${WHEEL_ARGS[@]}")"
           printf '%s\n' "${STEP_JSON}"
           SHOULD_OPEN="$(printf '%s' "${STEP_JSON}" | python -c "import json, sys; print(str(bool(json.load(sys.stdin).get('should_open_issue', False))).lower())")"
