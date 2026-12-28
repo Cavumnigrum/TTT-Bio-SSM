@@ -16,6 +16,9 @@ dependencies = [
     "lightgbm>=4.3",
 ]
 
+[project.scripts]
+medaittt = "medaittt.cli:main"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",

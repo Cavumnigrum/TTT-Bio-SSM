@@ -1,0 +1,388 @@
+"""Единый CLI MedAITTT: shard, train-session, calibrate-stage3, eval-benchmark, kaggle-make, autopilot-step."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Literal
+
+import torch
+
+from medaittt.config import REGIME_PRESETS, ModelConfig
+from medaittt.eval.benchmark import BenchmarkSuiteRunner
+from medaittt.kaggle.autopilot import AutopilotOrchestrator
+from medaittt.kaggle.generator import KagglePackageGenerator, wait_for_dataset_file_size
+from medaittt.model.backbone import MedAITTTModel
+from medaittt.shards.adapters import (
+    AuricleAdapter,
+    BigIdeasGlycemicAdapter,
+    CinC2019Adapter,
+    DatasetAdapter,
+    MIMICWaveformStreamAdapter,
+    MySeizureGaugeAdapter,
+    PerHeartAdapter,
+    StanfordCovidAdapter,
+    SyntheticBifurcationAdapter,
+    TolifeCopdAdapter,
+    VitalDBAdapter,
+    WearablePretrainAdapter,
+    WichersCSDAdapter,
+    compile_adapter_to_shard,
+)
+from medaittt.shards.io import TokenShardReader
+from medaittt.train.sampler import DeterministicShardSampler
+from medaittt.train.stages import (
+    CheckpointFingerprintMismatchError,
+    TrainSessionConfig,
+    load_stage3_artifacts,
+    run_stage3_calibration,
+    save_stage3_artifacts,
+)
+from medaittt.train.stages import TimeBudgetSessionRunner
+
+
+def _build_model_config(preset: str) -> ModelConfig:
+    """Создаёт ``ModelConfig`` по имени пресета (``tiny`` или ``base_12m``)."""
+    if preset == "tiny":
+        return ModelConfig.tiny()
+    if preset == "base_12m":
+        return ModelConfig.base_12m()
+    raise ValueError(f"Неизвестный пресет модели: {preset!r}. Ожидается 'tiny' или 'base_12m'.")
+
+
+def _build_adapter(args: argparse.Namespace) -> DatasetAdapter:
+    """Создаёт адаптер датасета по флагам CLI ``shard``."""
+    if args.synthetic or args.dataset == "synthetic_bifurcation":
+        return SyntheticBifurcationAdapter(
+            n_subjects=args.n_subjects,
+            n_tokens=args.n_tokens,
+            cal_tokens=args.cal_tokens,
+            dt_sec=args.dt_sec,
+            seed=args.seed,
+        )
+    if args.input_dir is None:
+        raise ValueError("Для несинтетического адаптера требуется указать --input-dir.")
+    root = Path(args.input_dir)
+    registry: dict[str, DatasetAdapter] = {
+        "cinc2019": CinC2019Adapter(root),
+        "vitaldb": VitalDBAdapter(root),
+        "auricle": AuricleAdapter(root),
+        "stanford_covid": StanfordCovidAdapter(root),
+        "tolife_copd": TolifeCopdAdapter(root),
+        "perheart": PerHeartAdapter(root),
+        "my_seizure_gauge": MySeizureGaugeAdapter(root),
+        "big_ideas_glycemic": BigIdeasGlycemicAdapter(root),
+        "mimic_waveform": MIMICWaveformStreamAdapter(root),
+        "wearable_pretrain": WearablePretrainAdapter(root),
+        "wichers_csd": WichersCSDAdapter(root),
+    }
+    if args.dataset not in registry:
+        raise ValueError(f"Неизвестный адаптер --dataset={args.dataset!r}. Доступны: {sorted(registry)}")
+    return registry[args.dataset]
+
+
+def _load_model_from_checkpoint(checkpoint_path: Path, preset: str) -> MedAITTTModel:
+    """Загружает ``MedAITTTModel`` с ``weights_only=True`` и строгой сверкой отпечатка."""
+    cfg = _build_model_config(preset)
+    model = MedAITTTModel(cfg)
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    ckpt_fp = str(ckpt.get("model_config_fingerprint", ""))
+    expected_fp = cfg.fingerprint()
+    if ckpt_fp != expected_fp:
+        raise CheckpointFingerprintMismatchError(
+            f"Несовпадение model_config_fingerprint в {checkpoint_path}: {ckpt_fp} != {expected_fp}"
+        )
+    model.load_state_dict(ckpt["model_state_dict"])
+    return model
+
+
+def _resolve_clinical_rule(
+    requested_rule: str,
+    shard_dir: Path,
+) -> Literal["news2", "nightsignal"]:
+    """Выбирает клиническое правило сравнения; при ``auto`` учитывает ``dataset_id`` шарда."""
+    if requested_rule == "news2":
+        return "news2"
+    if requested_rule == "nightsignal":
+        return "nightsignal"
+    if requested_rule != "auto":
+        raise ValueError(f"Неизвестное правило --clinical-rule={requested_rule!r}")
+    manifest = json.loads((shard_dir / "manifest.json").read_text(encoding="utf-8"))
+    dataset_id = str(manifest.get("dataset_id", ""))
+    # Для синтетики и Stanford COVID нет полного набора витальных каналов NEWS2.
+    if dataset_id.startswith("synthetic") or dataset_id == "stanford_covid":
+        return "nightsignal"
+    return "news2"
+
+
+def _cmd_shard(args: argparse.Namespace) -> int:
+    """Выполняет подкоманду ``medaittt shard``."""
+    adapter = _build_adapter(args)
+    out_dir = compile_adapter_to_shard(adapter, Path(args.out_dir), write_events=not args.no_events)
+    print(f"Шард сохранён: {out_dir}")
+    return 0
+
+
+def _cmd_train_session(args: argparse.Namespace) -> int:
+    """Выполняет подкоманду ``medaittt train-session``."""
+    cfg = _build_model_config(args.preset)
+    model = MedAITTTModel(cfg)
+    if args.init_from is not None:
+        init_ckpt = torch.load(Path(args.init_from), map_location="cpu", weights_only=True)
+        if str(init_ckpt.get("model_config_fingerprint", "")) != cfg.fingerprint():
+            raise CheckpointFingerprintMismatchError("Несовпадение отпечатка в --init-from чекпоинте.")
+        model.load_state_dict(init_ckpt["model_state_dict"])
+
+    fisher_diags = None
+    if args.fisher_from is not None:
+        stage3 = load_stage3_artifacts(
+            Path(args.fisher_from),
+            map_location="cpu",
+            expected_fingerprint=cfg.fingerprint(),
+        )
+        fisher_diags = stage3.fisher_diags
+        for block, basis in zip(model.ettt_layers, stage3.svd_bases):
+            block.install_gradient_svd_basis(basis.u1_init, basis.v1_init, basis.u2_init, basis.v2_init)
+
+    session_cfg = TrainSessionConfig(
+        stage=args.stage,
+        run_seed=args.seed,
+        total_steps=args.steps,
+        batch_size=args.batch_size,
+        seq_len=args.seq_len,
+        lr=args.lr,
+        max_hours=args.max_hours,
+        checkpoint_every=args.checkpoint_every,
+        cal_len=args.cal_len,
+        eval_len=args.eval_len,
+        gap_steps=args.gap_steps,
+        k_inner=args.k_inner,
+    )
+    readers = [TokenShardReader(Path(p)) for p in args.shard_dir]
+    try:
+        sampler = DeterministicShardSampler(readers, split=args.split, seq_len=args.seq_len)
+        device = torch.device("cuda" if torch.cuda.is_available() and not args.cpu else "cpu")
+        model.to(device)
+        runner = TimeBudgetSessionRunner(
+            model=model,
+            sampler=sampler,
+            config=session_cfg,
+            work_dir=Path(args.work_dir),
+            device=device,
+            fisher_diags=fisher_diags,
+        )
+        summary = runner.run(max_steps=args.max_steps)
+    finally:
+        for reader in readers:
+            reader.close()
+    print(json.dumps(summary, ensure_ascii=False))
+    return 0
+
+
+def _cmd_calibrate_stage3(args: argparse.Namespace) -> int:
+    """Выполняет подкоманду ``medaittt calibrate-stage3``."""
+    model = _load_model_from_checkpoint(Path(args.checkpoint), args.preset)
+    readers = [TokenShardReader(Path(p)) for p in args.shard_dir]
+    try:
+        sampler = DeterministicShardSampler(readers, split=args.split, seq_len=args.seq_len)
+        device = torch.device("cuda" if torch.cuda.is_available() and not args.cpu else "cpu")
+        model.to(device)
+        artifacts = run_stage3_calibration(
+            model=model,
+            sampler=sampler,
+            n_segments=args.n_segments,
+            seed=args.seed,
+            device=device,
+        )
+    finally:
+        for reader in readers:
+            reader.close()
+    save_stage3_artifacts(artifacts, Path(args.out))
+    print(f"Артефакты Этапа 3 сохранены: {args.out}")
+    return 0
+
+
+def _cmd_eval_benchmark(args: argparse.Namespace) -> int:
+    """Выполняет подкоманду ``medaittt eval-benchmark``."""
+    shard_dir = Path(args.shard_dir)
+    events_path = Path(args.events) if args.events is not None else shard_dir / "events.parquet"
+    model = _load_model_from_checkpoint(Path(args.checkpoint), args.preset)
+    stage3 = load_stage3_artifacts(
+        Path(args.stage3),
+        map_location="cpu",
+        expected_fingerprint=model.cfg.fingerprint(),
+    )
+    # load_stage3_artifacts не мутирует модель: восстанавливаем SVD-базис явно до оценки.
+    for block, basis in zip(model.ettt_layers, stage3.svd_bases):
+        block.install_gradient_svd_basis(basis.u1_init, basis.v1_init, basis.u2_init, basis.v2_init)
+
+    preset = REGIME_PRESETS[args.regime]
+    clinical_rule = _resolve_clinical_rule(args.clinical_rule, shard_dir)
+    rank_scan = tuple(int(tok.strip()) for tok in args.rank_scan.split(",") if tok.strip())
+    runner = BenchmarkSuiteRunner(
+        model=model,
+        stage3=stage3,
+        preset=preset,
+        train_shard_dir=Path(args.train_shard_dir) if args.train_shard_dir else None,
+        train_events_path=Path(args.train_events) if args.train_events else None,
+        clinical_rule=clinical_rule,
+        rank_scan=rank_scan,
+        monitor_n_cal_steps=args.monitor_n_cal_steps,
+    )
+    report = runner.run(shard_dir=shard_dir, events_path=events_path, output_dir=Path(args.out_dir))
+    print(f"Отчёт бенчмарка сохранён в {args.out_dir} (правило={clinical_rule}, субъектов={report['n_subjects']})")
+    return 0
+
+
+def _cmd_kaggle_make(args: argparse.Namespace) -> int:
+    """Выполняет подкоманду ``medaittt kaggle-make``."""
+    gen = KagglePackageGenerator(args.username)
+    out_root = Path(args.out_dir)
+    if args.wheel is not None:
+        gen.generate_code_dataset(Path(args.wheel), out_root / "code-dataset")
+    gen.generate_cloud_sharding_kernels(out_root / "sharding", public_datasets=not args.private_sharding)
+    gen.generate_ping_pong_kernels(
+        out_root / "kernels",
+        shard_dataset_slugs=list(args.shard_slug),
+        max_hours=args.max_hours,
+    )
+    print(f"Пакет Kaggle сгенерирован в: {out_root}")
+    return 0
+
+
+def _cmd_autopilot_step(args: argparse.Namespace) -> int:
+    """Выполняет подкоманду ``medaittt autopilot-step``."""
+    orch = AutopilotOrchestrator(
+        state_path=Path(args.state),
+        kernels_dir=Path(args.kernels_dir),
+        kaggle_username=args.username,
+        dry_run=not args.execute,
+    )
+    if args.action == "deploy-code" and args.wheel is not None:
+        wheel_path = Path(args.wheel)
+        slug = args.dataset_slug or f"{args.username}/medaittt-code"
+        if args.execute:
+            wait_for_dataset_file_size(
+                orch.cli_runner,
+                dataset_slug=slug,
+                filename=wheel_path.name,
+                expected_bytes=wheel_path.stat().st_size,
+            )
+    result = orch.step(action=args.action, remaining_gpu_hours=args.remaining_hours)
+    print(
+        json.dumps(
+            {
+                "action": result.action,
+                "status": result.state.status,
+                "planned_hours": result.planned_hours,
+                "planned_commands": result.planned_commands,
+                "message": result.message,
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Строит парсер аргументов командной строки ``medaittt``."""
+    parser = argparse.ArgumentParser(prog="medaittt", description="CLI ядра MedAITTT (Очередь 1).")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_shard = sub.add_parser("shard", help="Компилирует датасет или синтетику в ShardFormat v1.")
+    p_shard.add_argument("--synthetic", action="store_true", help="Использовать SyntheticBifurcationAdapter.")
+    p_shard.add_argument("--dataset", default="synthetic_bifurcation", help="Идентификатор адаптера датасета.")
+    p_shard.add_argument("--input-dir", default=None, help="Путь к исходному датасету (не нужен для --synthetic).")
+    p_shard.add_argument("--out-dir", required=True, help="Целевая директория шарда.")
+    p_shard.add_argument("--n-subjects", type=int, default=20)
+    p_shard.add_argument("--n-tokens", type=int, default=400)
+    p_shard.add_argument("--cal-tokens", type=int, default=120)
+    p_shard.add_argument("--dt-sec", type=float, default=60.0)
+    p_shard.add_argument("--seed", type=int, default=0)
+    p_shard.add_argument("--no-events", action="store_true")
+    p_shard.set_defaults(func=_cmd_shard)
+
+    p_train = sub.add_parser("train-session", help="Запускает сессию обучения Этапа 1 или 2.")
+    p_train.add_argument("--shard-dir", action="append", required=True, help="Директория шарда (можно повторять).")
+    p_train.add_argument("--work-dir", required=True, help="Директория checkpoint.pt, session.json и metrics.jsonl.")
+    p_train.add_argument("--preset", choices=("tiny", "base_12m"), default="tiny")
+    p_train.add_argument("--stage", type=int, choices=(1, 2), default=1)
+    p_train.add_argument("--steps", type=int, default=4)
+    p_train.add_argument("--max-steps", type=int, default=None)
+    p_train.add_argument("--batch-size", type=int, default=2)
+    p_train.add_argument("--seq-len", type=int, default=32)
+    p_train.add_argument("--cal-len", type=int, default=16)
+    p_train.add_argument("--eval-len", type=int, default=16)
+    p_train.add_argument("--gap-steps", type=int, default=4)
+    p_train.add_argument("--k-inner", type=int, default=2)
+    p_train.add_argument("--lr", type=float, default=3e-4)
+    p_train.add_argument("--seed", type=int, default=42)
+    p_train.add_argument("--max-hours", type=float, default=10.75)
+    p_train.add_argument("--checkpoint-every", type=int, default=2)
+    p_train.add_argument("--split", default="pretrain_train")
+    p_train.add_argument("--init-from", default=None)
+    p_train.add_argument("--fisher-from", default=None)
+    p_train.add_argument("--cpu", action="store_true")
+    p_train.set_defaults(func=_cmd_train_session)
+
+    p_cal = sub.add_parser("calibrate-stage3", help="Выполняет калибровку SVD, Fisher F0 и Engram.")
+    p_cal.add_argument("--shard-dir", action="append", required=True)
+    p_cal.add_argument("--checkpoint", required=True)
+    p_cal.add_argument("--out", required=True)
+    p_cal.add_argument("--preset", choices=("tiny", "base_12m"), default="tiny")
+    p_cal.add_argument("--split", default="pretrain_val")
+    p_cal.add_argument("--n-segments", type=int, default=4)
+    p_cal.add_argument("--seq-len", type=int, default=32)
+    p_cal.add_argument("--seed", type=int, default=0)
+    p_cal.add_argument("--cpu", action="store_true")
+    p_cal.set_defaults(func=_cmd_calibrate_stage3)
+
+    p_eval = sub.add_parser("eval-benchmark", help="Запускает бенчмарк 7 конфигураций и ранг-скан.")
+    p_eval.add_argument("--shard-dir", required=True)
+    p_eval.add_argument("--events", default=None)
+    p_eval.add_argument("--checkpoint", required=True)
+    p_eval.add_argument("--stage3", required=True)
+    p_eval.add_argument("--out-dir", required=True)
+    p_eval.add_argument("--preset", choices=("tiny", "base_12m"), default="tiny")
+    p_eval.add_argument("--regime", choices=tuple(REGIME_PRESETS.keys()), default="intraop_fast")
+    p_eval.add_argument("--clinical-rule", choices=("auto", "news2", "nightsignal"), default="auto")
+    p_eval.add_argument("--rank-scan", default="1,2,4,8,16")
+    p_eval.add_argument("--train-shard-dir", default=None)
+    p_eval.add_argument("--train-events", default=None)
+    p_eval.add_argument("--monitor-n-cal-steps", type=int, default=3)
+    p_eval.set_defaults(func=_cmd_eval_benchmark)
+
+    p_kmake = sub.add_parser("kaggle-make", help="Генерирует пакеты кода, CPU-шардинга и GPU Ping-Pong.")
+    p_kmake.add_argument("--username", required=True)
+    p_kmake.add_argument("--out-dir", required=True)
+    p_kmake.add_argument("--wheel", default=None)
+    p_kmake.add_argument("--shard-slug", action="append", default=[])
+    p_kmake.add_argument("--max-hours", type=float, default=10.75)
+    p_kmake.add_argument("--private-sharding", action="store_true")
+    p_kmake.set_defaults(func=_cmd_kaggle_make)
+
+    p_auto = sub.add_parser("autopilot-step", help="Выполняет один такт AutopilotOrchestrator.")
+    p_auto.add_argument("--state", required=True)
+    p_auto.add_argument("--kernels-dir", required=True)
+    p_auto.add_argument("--username", required=True)
+    p_auto.add_argument("--action", choices=("step", "continue", "pause", "deploy-code"), default="step")
+    p_auto.add_argument("--remaining-hours", type=float, default=None)
+    p_auto.add_argument("--execute", action="store_true", help="Отключает режим dry_run по умолчанию.")
+    p_auto.add_argument("--wheel", default=None)
+    p_auto.add_argument("--dataset-slug", default=None)
+    p_auto.set_defaults(func=_cmd_autopilot_step)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Точка входа консольной утилиты ``medaittt``."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

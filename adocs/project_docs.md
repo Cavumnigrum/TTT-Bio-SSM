@@ -4,7 +4,7 @@
 
 | Очередь | Содержание | Статус |
 | :--- | :--- | :--- |
-| **Очередь 1** | `R&D Core` (`medaittt`, PyTorch 12M), конвейер шардинга `ShardFormat v1`, автопилот Kaggle `2 × T4` Ping-Pong + GitHub Actions, 7-конфигурационный бенчмарк Open Access | **Дизайн утверждён, TDD-план реализации готов** |
+| **Очередь 1** | `R&D Core` (`medaittt`, PyTorch 12M), конвейер шардинга `ShardFormat v1`, автопилот Kaggle `2 × T4` Ping-Pong + GitHub Actions, 7-конфигурационный бенчмарк Open Access | **Реализовано и проверено на CPU-тестах** |
 | **Очередь 2** | Экспорт в ONNX / LiteRT INT8 / CoreML, нативный C++20/NEON модуль аналитического шага LoRA (73.7K параметров) и FD-FTLE | Запланирована после Очереди 1 |
 | **Очередь 3** | Продуктовый сервис (B2C «Невидимый присмотр», B2B-SDK, интеграция с ДМС / СберСтрахование, BLE-коннекторы к устройствам) | Запланирована после Очереди 2 |
 
@@ -15,7 +15,29 @@
 - [docs/superpowers/plans/2026-12-28-medaittt-rd-core.md](../docs/superpowers/plans/2026-12-28-medaittt-rd-core.md) — пошаговый TDD-план реализации Очереди 1 (Task 1–10).
 - `adocs/` — актуальная русскоязычная база знаний проекта (`architecture.md`, `decisions_and_approaches.md`, `project_docs.md`, `risks.md`, `improvements.md`, `simplifications_log.md`).
 - `docs/idea.md.bak` — локальная резервная копия (в `.gitignore`).
-- *Директории `src/medaittt/`, `tests/`, `.github/workflows/` будут созданы после утверждения спецификации и составления TDD-плана.*
+- `src/medaittt/` — пакет ядра Очереди 1:
+  - `config.py` — `ModelConfig` (`tiny`, `base_12m`) и 5 пресетов `REGIME_PRESETS`.
+  - `cli.py` — единый CLI (`medaittt` / `python -m medaittt.cli`).
+  - `shards/` — бинарный формат `ShardFormat v1` (`schema.py`, `io.py`) и адаптеры `adapters/` (`base.py`, `synthetic.py`, `clinical.py`, `wearables.py`).
+  - `model/` — `frontend.py` (`DualPathFrontEnd`), `bio_ssm.py` (2×2 ZOH `BioSSMBlock` с `O(L)` parallel scan), `ettt.py` (`ElasticGatedTTTBlock` с аналитическим LoRA-шагом), `jepa_head.py` (`MultiHorizonJEPAHead`), `backbone.py` (`MedAITTTModel` и `closed_loop_step_phi_ref`).
+  - `train/` — `losses.py` (`gaussian_jepa_nll`, `vicreg_loss`), `sampler.py` (`DeterministicShardSampler`), `stages.py` (Этапы 1–3, `TimeBudgetSessionRunner`).
+  - `monitor/` — `engram.py` (`EngramRankSizer`, `FLR`), `csd.py` (`OneStepFDFTLE`, остаточные CSD-метрики), `cusum.py` (`ConformalCusumDetector`), `online.py` (`OnlineAttractorMonitor`).
+  - `eval/` — `metrics.py` (`evaluate_cohort_traces`, `cinc2019_utility`), `baselines.py` (`News2Baseline`, `NightSignalBaseline`, `SchefferClassicalCSDBaseline`, `SupervisedOutOfDomainBaseline`), `benchmark.py` (`BenchmarkSuiteRunner`, `run_auricle_linear_probe`).
+  - `kaggle/` — `generator.py` (`KagglePackageGenerator`, `write_json_utf8_no_bom`, `assert_no_utf8_bom`, `wait_for_dataset_file_size`), `autopilot.py` (`AutopilotOrchestrator`, `QuotaPolicy`, `AutopilotState`).
+- `tests/` — 10 тестовых модулей `pytest` на CPU:
+  - `test_config_and_shards.py`, `test_adapters.py`, `test_frontend_and_ssm.py`, `test_ettt_lora.py`, `test_backbone_and_closed_loop.py`, `test_train_stages.py`, `test_engram_and_csd.py`, `test_online_monitor.py`, `test_eval_and_baselines.py`, `test_kaggle_and_autopilot.py`.
+- `.github/workflows/autopilot.yml` — почасовой GitHub Actions workflow (`schedule` + `workflow_dispatch`: `step`, `deploy-code`, `continue`, `pause`) на изолированной ветке `autopilot-state` с явной установкой `kaggle` и `six`.
+
+### Команды CLI (`medaittt` / `python -m medaittt.cli`)
+
+| Команда | Назначение |
+| :--- | :--- |
+| `medaittt shard` | Компиляция Open Access адаптера или синтетики (`--synthetic`) в `ShardFormat v1` и `events.parquet` |
+| `medaittt train-session` | Сессия обучения Этапа 1 или 2 с атомарными чекпоинтами `checkpoint.pt`, `session.json`, `metrics.jsonl` |
+| `medaittt calibrate-stage3` | Калибровка Gradient-SVD базиса, диагонали Фишера `F0` и таблицы Engram (`stage3_artifacts.pt`) |
+| `medaittt eval-benchmark` | Бенчмарк 7 конфигураций §5.7, ранг-скан с `FLR`, выбор правила `--clinical-rule auto\|news2\|nightsignal` |
+| `medaittt kaggle-make` | Генерация `code-dataset`, CPU-ноутбуков шардинга и GPU Ping-Pong четвёрки без BOM и секретов |
+| `medaittt autopilot-step` | Один такт конечного автомата `AutopilotOrchestrator` (`dry_run` по умолчанию; `--execute` для `push`) |
 
 ## 3. Протокол датасетов (100% Open Access ядро)
 

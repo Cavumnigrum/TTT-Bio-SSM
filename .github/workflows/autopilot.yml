@@ -1,0 +1,144 @@
+name: MedAITTT Kaggle Autopilot
+
+on:
+  schedule:
+    - cron: "0 * * * *"
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Команда автопилота"
+        required: true
+        default: "step"
+        type: choice
+        options:
+          - step
+          - deploy-code
+          - continue
+          - pause
+      remaining_hours:
+        description: "Фактический остаток недельной GPU-квоты (опционально)"
+        required: false
+        default: ""
+        type: string
+      execute:
+        description: "Реально выполнять kaggle kernels push (false = dry_run)"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: medaittt-autopilot
+  cancel-in-progress: false
+
+jobs:
+  autopilot:
+    runs-on: ubuntu-latest
+    env:
+      KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+      KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+    steps:
+      - name: Checkout repository code
+        uses: actions/checkout@v4
+        with:
+          path: code
+
+      - name: Checkout isolated autopilot-state branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch autopilot-state "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" state || (
+            mkdir -p state
+            cd state
+            git init -b autopilot-state
+            git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          )
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Kaggle CLI dependencies and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install --no-cache-dir kaggle six build
+          python -m pip install --no-cache-dir -e code --no-deps
+
+      - name: Build code wheel on deploy-code
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'deploy-code'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m build --wheel --outdir code/dist code
+          medaittt kaggle-make --username "${KAGGLE_USERNAME}" --out-dir state/kaggle-pkg --wheel code/dist/*.whl
+          kaggle datasets version -p state/kaggle-pkg/code-dataset -m "Automated wheel deploy" || kaggle datasets create -p state/kaggle-pkg/code-dataset
+
+      - name: Run autopilot step
+        id: run_step
+        shell: bash
+        run: |
+          set -euo pipefail
+          ACTION="${{ github.event.inputs.action || 'step' }}"
+          EXECUTE_FLAG=""
+          if [[ "${{ vars.AUTOPILOT_EXECUTE }}" == "true" || "${{ github.event.inputs.execute }}" == "true" ]]; then
+            EXECUTE_FLAG="--execute"
+          fi
+          REM_ARGS=()
+          if [[ -n "${{ github.event.inputs.remaining_hours }}" ]]; then
+            REM_ARGS=(--remaining-hours "${{ github.event.inputs.remaining_hours }}")
+          fi
+          WHEEL_ARGS=()
+          if [[ "${ACTION}" == "deploy-code" ]]; then
+            WHEEL_PATH="$(ls code/dist/medaittt-*.whl | head -n 1)"
+            WHEEL_ARGS=(--wheel "${WHEEL_PATH}")
+          fi
+          medaittt autopilot-step \
+            --state state/state.json \
+            --kernels-dir state/kaggle-pkg/kernels \
+            --username "${KAGGLE_USERNAME}" \
+            --action "${ACTION}" \
+            ${EXECUTE_FLAG} \
+            "${REM_ARGS[@]}" \
+            "${WHEEL_ARGS[@]}"
+
+      - name: Open GitHub Issue on PAUSED_NEEDS_HUMAN
+        if: always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const statePath = 'state/state.json';
+            if (!fs.existsSync(statePath)) return;
+            const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+            if (state.status !== 'PAUSED_NEEDS_HUMAN' || !state.issue_payload) return;
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: state.issue_payload.title,
+              body: state.issue_payload.body,
+              labels: state.issue_payload.labels || ['autopilot', 'needs-human'],
+            });
+
+      - name: Persist state.json to autopilot-state branch
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd state
+          if [[ -z "$(git status --porcelain)" ]]; then
+            exit 0
+          fi
+          git config user.name "medaittt-autopilot"
+          git config user.email "autopilot@users.noreply.github.com"
+          git add -A
+          git commit -m "chore(autopilot): update state.json"
+          git push origin HEAD:autopilot-state

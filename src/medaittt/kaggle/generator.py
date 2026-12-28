@@ -1,0 +1,614 @@
+"""Генератор датасетов кода, CPU-шардинга и GPU Ping-Pong ядер Kaggle без BOM и секретов."""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import os
+import re
+import shutil
+import time
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+UTF8_BOM: bytes = b"\xef\xbb\xbf"
+_CODE_DATASET_SLUG: str = "medaittt-code"
+_TRAIN_INIT_SLUG: str = "medaittt-train-init"
+_TRAIN_A_SLUG: str = "medaittt-train-a"
+_TRAIN_B_SLUG: str = "medaittt-train-b"
+_EVAL_SLUG: str = "medaittt-eval"
+_INT_PATTERN: re.Pattern[str] = re.compile(r"^\d+$")
+_TABLE_BYTES_PATTERN: re.Pattern[str] = re.compile(r"(\d+)")
+
+
+def assert_no_utf8_bom(path: Path) -> None:
+    """Проверяет, что файл не начинается с префикса UTF-8 BOM (``0xEF 0xBB 0xBF``).
+
+    Args:
+        path: Путь к проверяемому файлу.
+
+    Raises:
+        FileNotFoundError: Если файл не существует.
+        ValueError: Если обнаружен префикс UTF-8 BOM.
+    """
+    target = Path(path)
+    with target.open("rb") as file_obj:
+        prefix = file_obj.read(len(UTF8_BOM))
+    if prefix == UTF8_BOM:
+        raise ValueError(f"Обнаружен недопустимый UTF-8 BOM в файле: {target}")
+
+
+def write_text_utf8_no_bom(path: Path, content: str) -> None:
+    """Атомарно записывает текст строго в UTF-8 без BOM с переводами строк LF.
+
+    Args:
+        path: Целевой путь файла.
+        content: Строковое содержимое файла.
+    """
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_name(f"{target.name}.tmp")
+    with tmp_path.open("w", encoding="utf-8", newline="\n") as file_obj:
+        file_obj.write(content)
+        file_obj.flush()
+        os.fsync(file_obj.fileno())
+    os.replace(tmp_path, target)
+    assert_no_utf8_bom(target)
+
+
+def write_json_utf8_no_bom(path: Path, payload: Mapping[str, Any]) -> None:
+    """Атомарно записывает JSON-объект строго в UTF-8 без BOM.
+
+    Kaggle API отклоняет метаданные с BOM, создаваемые PowerShell 5.1 ``Out-File``.
+
+    Args:
+        path: Целевой путь JSON-файла.
+        payload: Сериализуемый словарь JSON.
+    """
+    serialized = json.dumps(dict(payload), indent=2, ensure_ascii=False) + "\n"
+    write_text_utf8_no_bom(path, serialized)
+
+
+def _parse_exact_byte_count(raw_value: Any) -> int | None:
+    """Извлекает точное целое число байт без приближённого округления KB/MB."""
+    if isinstance(raw_value, bool) or raw_value is None:
+        return None
+    if isinstance(raw_value, int):
+        return raw_value if raw_value >= 0 else None
+    text = str(raw_value).strip().replace(",", "").replace("_", "")
+    if _INT_PATTERN.match(text):
+        return int(text)
+    return None
+
+
+def _matches_filename(candidate: str, expected_filename: str) -> bool:
+    """Сравнивает имя файла из ответа Kaggle CLI с ожидаемым базовым именем."""
+    cleaned = candidate.strip()
+    return cleaned == expected_filename or Path(cleaned).name == expected_filename
+
+
+def _extract_size_from_json(raw_output: str, filename: str) -> int | None:
+    """Извлекает точный размер файла из JSON-ответа ``kaggle datasets files``."""
+    stripped = raw_output.strip()
+    if not stripped or stripped[0] not in "{[":
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError:
+        return None
+
+    items: list[Any]
+    if isinstance(parsed, list):
+        items = parsed
+    elif isinstance(parsed, dict):
+        nested = parsed.get("files")
+        if nested is None:
+            nested = parsed.get("datasetFiles")
+        if not isinstance(nested, list):
+            return None
+        items = nested
+    else:
+        return None
+
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        name_val = str(item.get("name") or item.get("fileName") or item.get("ref") or "")
+        if not _matches_filename(name_val, filename):
+            continue
+        for key in ("totalBytes", "bytes", "fileSize", "size"):
+            exact = _parse_exact_byte_count(item.get(key))
+            if exact is not None:
+                return exact
+    return None
+
+
+def _extract_size_from_csv_or_table(raw_output: str, filename: str) -> int | None:
+    """Извлекает точный размер файла из CSV- или табличного вывода Kaggle CLI."""
+    lines = [line for line in raw_output.splitlines() if line.strip()]
+    if not lines:
+        return None
+
+    # Приоритет CSV-формата: точные имена колонок защищают от ложного совпадения с датой.
+    if "," in lines[0]:
+        reader = csv.DictReader(io.StringIO("\n".join(lines)))
+        for row in reader:
+            name_val = str(row.get("name") or row.get("fileName") or row.get("ref") or "")
+            if not _matches_filename(name_val, filename):
+                continue
+            for key in ("totalBytes", "bytes", "fileSize", "size"):
+                exact = _parse_exact_byte_count(row.get(key))
+                if exact is not None:
+                    return exact
+
+    # Запасной разбор текстовой таблицы Kaggle CLI (разделители — пробелы).
+    for line in lines:
+        if filename not in line or line.lstrip().startswith(("name ", "----")):
+            continue
+        tokens = line.split()
+        if not tokens or not _matches_filename(tokens[0], filename):
+            continue
+        for token in tokens[1:]:
+            exact = _parse_exact_byte_count(token)
+            if exact is not None:
+                return exact
+        # На случай пробельного суффикса "bytes" сразу после числа.
+        match = _TABLE_BYTES_PATTERN.search(line[len(tokens[0]) :])
+        if match is not None and "bytes" in line.lower():
+            return int(match.group(1))
+    return None
+
+
+def _extract_dataset_file_size(raw_output: str, filename: str) -> int | None:
+    """Универсально извлекает точный размер файла в байтах из JSON, CSV или таблицы."""
+    size_json = _extract_size_from_json(raw_output, filename)
+    if size_json is not None:
+        return size_json
+    return _extract_size_from_csv_or_table(raw_output, filename)
+
+
+def wait_for_dataset_file_size(
+    cli_runner: Callable[[list[str]], str],
+    dataset_slug: str,
+    filename: str,
+    expected_bytes: int,
+    max_attempts: int = 20,
+    poll_sec: float = 5.0,
+) -> None:
+    """Ожидает появления точного размера файла ``expected_bytes`` в Kaggle Dataset.
+
+    Защищает от гонки статуса ``"ready"``: Kaggle CLI временно отдаёт старый размер
+    предыдущей версии ``.whl``, пока новый файл реплицируется в хранилище.
+
+    Args:
+        cli_runner: Функция запуска внешней команды Kaggle CLI, возвращающая stdout.
+        dataset_slug: Полный идентификатор датасета вида ``username/slug``.
+        filename: Имя проверяемого файла (например, ``medaittt-0.1.0-py3-none-any.whl``).
+        expected_bytes: Точный ожидаемый размер файла в байтах.
+        max_attempts: Максимальное число попыток опроса.
+        poll_sec: Пауза между попытками в секундах.
+
+    Raises:
+        ValueError: Если аргументы имеют недопустимые значения.
+        TimeoutError: Если точный размер не появился за ``max_attempts`` попыток.
+    """
+    if not dataset_slug.strip() or not filename.strip():
+        raise ValueError("Параметры dataset_slug и filename не должны быть пустыми.")
+    if isinstance(expected_bytes, bool) or expected_bytes < 0:
+        raise ValueError(f"Параметр expected_bytes должен быть >= 0, получено: {expected_bytes!r}")
+    if isinstance(max_attempts, bool) or max_attempts < 1:
+        raise ValueError(f"Параметр max_attempts должен быть >= 1, получено: {max_attempts!r}")
+    if isinstance(poll_sec, bool) or poll_sec < 0.0:
+        raise ValueError(f"Параметр poll_sec должен быть >= 0, получено: {poll_sec!r}")
+
+    last_seen: int | None = None
+    cmd = ["kaggle", "datasets", "files", dataset_slug, "--csv"]
+    for attempt in range(max_attempts):
+        raw_output = cli_runner(cmd)
+        size_bytes = _extract_dataset_file_size(raw_output, filename)
+        last_seen = size_bytes
+        if size_bytes == expected_bytes:
+            return
+        if attempt + 1 < max_attempts and poll_sec > 0.0:
+            time.sleep(poll_sec)
+
+    raise TimeoutError(
+        f"Размер файла {filename} в {dataset_slug} не достиг {expected_bytes} байт "
+        f"за {max_attempts} попыток (последнее значение: {last_seen})."
+    )
+
+
+def _build_notebook_dict(code_cells: Sequence[str]) -> dict[str, Any]:
+    """Формирует валидный Jupyter Notebook формата nbformat 4.5 без метаданных секретов."""
+    cells: list[dict[str, Any]] = []
+    for idx, src in enumerate(code_cells):
+        lines = [line + "\n" for line in src.rstrip("\n").splitlines()]
+        cells.append(
+            {
+                "cell_type": "code",
+                "execution_count": None,
+                "id": f"medaittt-cell-{idx}",
+                "metadata": {},
+                "outputs": [],
+                "source": lines,
+            }
+        )
+    return {
+        "cells": cells,
+        "metadata": {
+            "kernelspec": {
+                "display_name": "Python 3",
+                "language": "python",
+                "name": "python3",
+            },
+            "language_info": {
+                "name": "python",
+                "version": "3.11",
+            },
+        },
+        "nbformat": 4,
+        "nbformat_minor": 5,
+    }
+
+
+def _install_wheel_cell(code_slug: str) -> str:
+    """Возвращает код ячейки установки ``medaittt-*.whl`` из примонтированного датасета."""
+    return f"""import glob
+import subprocess
+import sys
+
+wheels = sorted(glob.glob('/kaggle/input/{code_slug}/medaittt-*.whl'))
+if not wheels:
+    raise FileNotFoundError('Не найден wheel-пакет medaittt в /kaggle/input/{code_slug}/')
+subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--no-deps', wheels[-1]])
+print('Installed:', wheels[-1])"""
+
+
+def _sharding_cell(job_name: str, dataset_slug: str, public_datasets: bool, dataset_id: str) -> str:
+    """Возвращает код ячейки CPU-шардинга Open Access датасета без расхода GPU-квоты."""
+    is_private = "False" if public_datasets else "True"
+    return f"""import json
+from pathlib import Path
+import subprocess
+import sys
+
+out_root = Path('/kaggle/working/{job_name}')
+out_root.mkdir(parents=True, exist_ok=True)
+shard_dir = out_root / 'shard'
+subprocess.check_call([
+    sys.executable, '-m', 'medaittt.cli', 'shard',
+    '--dataset', '{dataset_id}',
+    '--input-dir', '/kaggle/input/{job_name}',
+    '--out-dir', str(shard_dir),
+])
+meta = {{
+    'title': '{dataset_slug}',
+    'id': '{dataset_slug}',
+    'licenses': [{{'name': 'CC0-1.0'}}],
+    'isPrivate': {is_private},
+}}
+(out_root / 'dataset-metadata.json').write_text(
+    json.dumps(meta, indent=2, ensure_ascii=False) + '\\n',
+    encoding='utf-8',
+)
+print('Shard compiled:', shard_dir)"""
+
+
+def _train_worker_cell(
+    slot_slug: str,
+    shard_dataset_slugs: Sequence[str],
+    max_hours: float,
+    is_init: bool,
+) -> str:
+    """Возвращает код ячейки тренировочного GPU-воркера с автопоиском свежего чекпоинта."""
+    shard_paths = [f"/kaggle/input/{slug.split('/')[-1]}" for slug in shard_dataset_slugs]
+    resume_block = (
+        "# Стартовый слот не переносит старый чекпоинт из другого ядра.\n"
+        "resume_src = None"
+        if is_init
+        else """# Ищем самый свежий checkpoint.pt по global_step среди входов соседнего слота.
+candidates = []
+for session_file in Path('/kaggle/input').rglob('session.json'):
+    ckpt_file = session_file.parent / 'checkpoint.pt'
+    if not ckpt_file.exists():
+        continue
+    info = json.loads(session_file.read_text(encoding='utf-8'))
+    candidates.append((int(info.get('global_step', -1)), session_file.parent))
+candidates.sort(key=lambda pair: pair[0], reverse=True)
+resume_src = candidates[0][1] if candidates else None"""
+    )
+    return f"""import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+work_dir = Path('/kaggle/working/train_state')
+work_dir.mkdir(parents=True, exist_ok=True)
+{resume_block}
+if resume_src is not None:
+    for fname in ('checkpoint.pt', 'session.json', 'metrics.jsonl'):
+        src = resume_src / fname
+        if src.exists():
+            shutil.copy2(src, work_dir / fname)
+    print('Resumed from:', resume_src)
+
+plan_candidates = list(Path('/kaggle/input').rglob('session_plan.json'))
+effective_hours = {max_hours:.4f}
+if plan_candidates:
+    plan_data = json.loads(plan_candidates[0].read_text(encoding='utf-8'))
+    effective_hours = float(plan_data.get('max_hours', effective_hours))
+
+shard_args = []
+for raw_root in {shard_paths!r}:
+    root_path = Path(raw_root)
+    if (root_path / 'manifest.json').exists():
+        shard_args.extend(['--shard-dir', str(root_path)])
+    elif root_path.exists():
+        for mf in sorted(root_path.rglob('manifest.json')):
+            shard_args.extend(['--shard-dir', str(mf.parent)])
+if not shard_args:
+    raise FileNotFoundError('Не найдены примонтированные шарды ShardFormat v1 в /kaggle/input/')
+
+cmd = [
+    sys.executable, '-m', 'medaittt.cli', 'train-session',
+    *shard_args,
+    '--work-dir', str(work_dir),
+    '--preset', 'base_12m',
+    '--max-hours', str(effective_hours),
+    '--steps', '10000',
+]
+print('Running slot {slot_slug}:', cmd)
+subprocess.check_call(cmd)"""
+
+
+def _eval_worker_cell(shard_dataset_slugs: Sequence[str]) -> str:
+    """Возвращает код ячейки калибровки Этапа 3 и сравнительного бенчмарка §5.7."""
+    shard_paths = [f"/kaggle/input/{slug.split('/')[-1]}" for slug in shard_dataset_slugs]
+    return f"""import json
+import subprocess
+import sys
+from pathlib import Path
+
+candidates = []
+for session_file in Path('/kaggle/input').rglob('session.json'):
+    ckpt_file = session_file.parent / 'checkpoint.pt'
+    if ckpt_file.exists():
+        info = json.loads(session_file.read_text(encoding='utf-8'))
+        candidates.append((int(info.get('global_step', -1)), ckpt_file))
+if not candidates:
+    raise FileNotFoundError('Не найден обученный checkpoint.pt для оценки.')
+candidates.sort(key=lambda pair: pair[0], reverse=True)
+ckpt_path = candidates[0][1]
+
+shard_dir = None
+for raw_root in {shard_paths!r}:
+    root_path = Path(raw_root)
+    if (root_path / 'manifest.json').exists():
+        shard_dir = root_path
+        break
+    if root_path.exists():
+        found = sorted(root_path.rglob('manifest.json'))
+        if found:
+            shard_dir = found[0].parent
+            break
+if shard_dir is None:
+    raise FileNotFoundError('Не найден шард оценки в /kaggle/input/.')
+
+out_dir = Path('/kaggle/working/eval_results')
+out_dir.mkdir(parents=True, exist_ok=True)
+stage3_path = out_dir / 'stage3_artifacts.pt'
+
+subprocess.check_call([
+    sys.executable, '-m', 'medaittt.cli', 'calibrate-stage3',
+    '--shard-dir', str(shard_dir),
+    '--checkpoint', str(ckpt_path),
+    '--out', str(stage3_path),
+    '--preset', 'base_12m',
+])
+subprocess.check_call([
+    sys.executable, '-m', 'medaittt.cli', 'eval-benchmark',
+    '--shard-dir', str(shard_dir),
+    '--checkpoint', str(ckpt_path),
+    '--stage3', str(stage3_path),
+    '--out-dir', str(out_dir),
+    '--preset', 'base_12m',
+    '--clinical-rule', 'auto',
+])"""
+
+
+class KagglePackageGenerator:
+    """Генерирует воспроизводимые Kaggle-пакеты кода, CPU-шардинга и GPU Ping-Pong."""
+
+    def __init__(self, kaggle_username: str) -> None:
+        """Инициализирует генератор с проверенным именем аккаунта Kaggle.
+
+        Args:
+            kaggle_username: Непустой slug пользователя Kaggle без пробелов и ``/``.
+
+        Raises:
+            ValueError: Если ``kaggle_username`` пуст или содержит недопустимые символы.
+        """
+        cleaned = kaggle_username.strip()
+        if not cleaned or "/" in cleaned or any(ch.isspace() for ch in cleaned):
+            raise ValueError(f"Некорректное имя пользователя Kaggle: {kaggle_username!r}")
+        self.kaggle_username = cleaned
+
+    @property
+    def code_dataset_slug(self) -> str:
+        """Полный slug датасета с wheel-пакетом ``medaittt``."""
+        return f"{self.kaggle_username}/{_CODE_DATASET_SLUG}"
+
+    def _kernel_id(self, slug: str) -> str:
+        """Формирует полный идентификатор Kaggle Kernel."""
+        return f"{self.kaggle_username}/{slug}"
+
+    def generate_code_dataset(self, wheel_path: Path, out_dir: Path) -> Path:
+        """Готовит директорию датасета кода с ``.whl`` и ``dataset-metadata.json`` без BOM.
+
+        Args:
+            wheel_path: Путь к собранному файлу ``.whl``.
+            out_dir: Целевая директория пакета датасета.
+
+        Returns:
+            Путь к подготовленной директории ``out_dir``.
+        """
+        src_wheel = Path(wheel_path)
+        if not src_wheel.is_file():
+            raise FileNotFoundError(f"Файл wheel не найден: {src_wheel}")
+        target_dir = Path(out_dir)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_wheel, target_dir / src_wheel.name)
+        metadata: dict[str, Any] = {
+            "title": "MedAITTT Code Wheel",
+            "id": self.code_dataset_slug,
+            "licenses": [{"name": "apache-2.0"}],
+            "isPrivate": True,
+        }
+        write_json_utf8_no_bom(target_dir / "dataset-metadata.json", metadata)
+        return target_dir
+
+    def generate_cloud_sharding_kernels(
+        self,
+        out_dir: Path,
+        public_datasets: bool = True,
+    ) -> list[Path]:
+        """Создаёт CPU-ноутбуки облачного шардинга Open Access датасетов.
+
+        Шардинг выполняется строго без GPU-квоты (``enable_gpu: False``) и с доступом
+        в интернет (``enable_internet: True``) для загрузки открытых источников.
+
+        Args:
+            out_dir: Корневая директория для подпапок ноутбуков шардинга.
+            public_datasets: Публиковать ли выходные шарды публично (обход квоты 100 ГБ).
+
+        Returns:
+            Список путей к сгенерированным директориям ядер.
+        """
+        jobs: tuple[tuple[str, str], ...] = (
+            ("medaittt-shard-tier0", "wearable_pretrain"),
+            ("medaittt-shard-clinical", "cinc2019"),
+            ("medaittt-shard-wearables", "stanford_covid"),
+        )
+        root = Path(out_dir)
+        created_dirs: list[Path] = []
+        for slug, dataset_id in jobs:
+            job_dir = root / slug
+            job_dir.mkdir(parents=True, exist_ok=True)
+            notebook = _build_notebook_dict(
+                [
+                    _install_wheel_cell(_CODE_DATASET_SLUG),
+                    _sharding_cell(slug, self._kernel_id(slug), public_datasets, dataset_id),
+                ]
+            )
+            nb_name = f"{slug}.ipynb"
+            write_json_utf8_no_bom(job_dir / nb_name, notebook)
+            metadata: dict[str, Any] = {
+                "id": self._kernel_id(slug),
+                "title": slug,
+                "code_file": nb_name,
+                "language": "python",
+                "kernel_type": "notebook",
+                "is_private": not public_datasets,
+                "enable_gpu": False,
+                "enable_tpu": False,
+                "enable_internet": True,
+                "dataset_sources": [self.code_dataset_slug],
+                "competition_sources": [],
+                "kernel_sources": [],
+            }
+            write_json_utf8_no_bom(job_dir / "kernel-metadata.json", metadata)
+            created_dirs.append(job_dir)
+        return created_dirs
+
+    def _write_gpu_kernel(
+        self,
+        root: Path,
+        slug: str,
+        code_cells: Sequence[str],
+        dataset_sources: Sequence[str],
+        kernel_sources: Sequence[str],
+    ) -> Path:
+        """Записывает один GPU-воркер без интернета и без секретов в UTF-8 без BOM."""
+        kernel_dir = root / slug
+        kernel_dir.mkdir(parents=True, exist_ok=True)
+        nb_name = f"{slug}.ipynb"
+        write_json_utf8_no_bom(kernel_dir / nb_name, _build_notebook_dict(code_cells))
+        metadata: dict[str, Any] = {
+            "id": self._kernel_id(slug),
+            "title": slug,
+            "code_file": nb_name,
+            "language": "python",
+            "kernel_type": "notebook",
+            "is_private": True,
+            "enable_gpu": True,
+            "enable_tpu": False,
+            "enable_internet": False,
+            "dataset_sources": list(dataset_sources),
+            "competition_sources": [],
+            "kernel_sources": list(kernel_sources),
+        }
+        write_json_utf8_no_bom(kernel_dir / "kernel-metadata.json", metadata)
+        return kernel_dir
+
+    def generate_ping_pong_kernels(
+        self,
+        out_dir: Path,
+        shard_dataset_slugs: list[str],
+        max_hours: float = 10.75,
+    ) -> dict[str, Path]:
+        """Генерирует зеркальную четвёрку GPU-ядер Ping-Pong (``init``, ``a``, ``b``, ``eval``).
+
+        Все тренировочные ядра изолированы от интернета (``enable_internet: False``) и не
+        используют ``Kaggle Secrets``.
+
+        Args:
+            out_dir: Корневая директория для папок ядер.
+            shard_dataset_slugs: Список полных slug'ов датасетов шардов.
+            max_hours: Целевой бюджет одной сессии обучения в часах.
+
+        Returns:
+            Словарь ``{slug: path}`` для четырёх ядер Ping-Pong.
+        """
+        if max_hours <= 0.0:
+            raise ValueError(f"Параметр max_hours должен быть > 0, получено: {max_hours!r}")
+        root = Path(out_dir)
+        datasets = [self.code_dataset_slug, *shard_dataset_slugs]
+        install_cell = _install_wheel_cell(_CODE_DATASET_SLUG)
+
+        init_dir = self._write_gpu_kernel(
+            root,
+            _TRAIN_INIT_SLUG,
+            [install_cell, _train_worker_cell(_TRAIN_INIT_SLUG, shard_dataset_slugs, max_hours, True)],
+            dataset_sources=datasets,
+            kernel_sources=[],
+        )
+        train_a_dir = self._write_gpu_kernel(
+            root,
+            _TRAIN_A_SLUG,
+            [install_cell, _train_worker_cell(_TRAIN_A_SLUG, shard_dataset_slugs, max_hours, False)],
+            dataset_sources=datasets,
+            kernel_sources=[self._kernel_id(_TRAIN_B_SLUG)],
+        )
+        train_b_dir = self._write_gpu_kernel(
+            root,
+            _TRAIN_B_SLUG,
+            [install_cell, _train_worker_cell(_TRAIN_B_SLUG, shard_dataset_slugs, max_hours, False)],
+            dataset_sources=datasets,
+            kernel_sources=[self._kernel_id(_TRAIN_A_SLUG)],
+        )
+        eval_dir = self._write_gpu_kernel(
+            root,
+            _EVAL_SLUG,
+            [install_cell, _eval_worker_cell(shard_dataset_slugs)],
+            dataset_sources=datasets,
+            kernel_sources=[self._kernel_id(_TRAIN_A_SLUG), self._kernel_id(_TRAIN_B_SLUG)],
+        )
+        return {
+            _TRAIN_INIT_SLUG: init_dir,
+            _TRAIN_A_SLUG: train_a_dir,
+            _TRAIN_B_SLUG: train_b_dir,
+            _EVAL_SLUG: eval_dir,
+        }
