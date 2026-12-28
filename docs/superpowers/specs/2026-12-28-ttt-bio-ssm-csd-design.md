@@ -1,7 +1,7 @@
 # Дизайн-документ: TTT Bio-SSM + CSD (Очередь 1 — R&D Core, Kaggle Ping-Pong Autopilot и Multi-Tier Benchmark)
 
 - **Дата:** 2026-12-28
-- **Статус:** На утверждении пользователя (`superpowers:brainstorming`)
+- **Статус:** Утверждён пользователем (2026-12-28)
 - **Базовая математическая концепция:** `docs/idea.md`
 
 ---

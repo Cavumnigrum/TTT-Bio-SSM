@@ -4,14 +4,15 @@
 
 | Очередь | Содержание | Статус |
 | :--- | :--- | :--- |
-| **Очередь 1** | `R&D Core` (`medaittt`, PyTorch 12M), конвейер шардинга `ShardFormat v1`, автопилот Kaggle `2 × T4` Ping-Pong + GitHub Actions, 7-конфигурационный бенчмарк Open Access | **Дизайн-документ готов, на утверждении пользователя** |
+| **Очередь 1** | `R&D Core` (`medaittt`, PyTorch 12M), конвейер шардинга `ShardFormat v1`, автопилот Kaggle `2 × T4` Ping-Pong + GitHub Actions, 7-конфигурационный бенчмарк Open Access | **Дизайн утверждён, TDD-план реализации готов** |
 | **Очередь 2** | Экспорт в ONNX / LiteRT INT8 / CoreML, нативный C++20/NEON модуль аналитического шага LoRA (73.7K параметров) и FD-FTLE | Запланирована после Очереди 1 |
 | **Очередь 3** | Продуктовый сервис (B2C «Невидимый присмотр», B2B-SDK, интеграция с ДМС / СберСтрахование, BLE-коннекторы к устройствам) | Запланирована после Очереди 2 |
 
 ## 2. Текущая структура репозитория
 
 - [docs/idea.md](../docs/idea.md) — исходная математическая постановка задачи и формулы Bio-SSM / E-TTT / CSD.
-- [docs/superpowers/specs/2026-12-28-ttt-bio-ssm-csd-design.md](../docs/superpowers/specs/2026-12-28-ttt-bio-ssm-csd-design.md) — утверждаемый дизайн-документ Очереди 1 (решения после `Builder Check` и интеграция Engram).
+- [docs/superpowers/specs/2026-12-28-ttt-bio-ssm-csd-design.md](../docs/superpowers/specs/2026-12-28-ttt-bio-ssm-csd-design.md) — утверждённый дизайн-документ Очереди 1 (решения после `Builder Check` и интеграция Engram).
+- [docs/superpowers/plans/2026-12-28-medaittt-rd-core.md](../docs/superpowers/plans/2026-12-28-medaittt-rd-core.md) — пошаговый TDD-план реализации Очереди 1 (Task 1–10).
 - `adocs/` — актуальная русскоязычная база знаний проекта (`architecture.md`, `decisions_and_approaches.md`, `project_docs.md`, `risks.md`, `improvements.md`, `simplifications_log.md`).
 - `docs/idea.md.bak` — локальная резервная копия (в `.gitignore`).
 - *Директории `src/medaittt/`, `tests/`, `.github/workflows/` будут созданы после утверждения спецификации и составления TDD-плана.*
