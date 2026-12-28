@@ -338,7 +338,8 @@ class OnlineAttractorMonitor:
             beta_fisher=self.beta_fisher,
             max_frob_radius=self.max_frob_radius,
         )
-        self._ftle_tracker = OneStepFDFTLE(eps=ftle_eps, seed=0)
+        # Интеграл FTLE считается по внешнему кольцевому self._ftle_buf, поэтому внутренний список отключён.
+        self._ftle_tracker = OneStepFDFTLE(eps=ftle_eps, seed=0, max_history=0)
         self._cusum = ConformalCusumDetector(
             k_slack=cusum_k_slack,
             alpha_alarm=cusum_alpha_alarm,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections import deque
 from dataclasses import dataclass
 
 import numpy as np
@@ -80,21 +81,42 @@ class OneStepFDFTLE:
     ``(ln sigma_hat_k, dt_k)`` для скользящего отношения ``sum(ln sigma_k) / sum(dt_k)``.
     """
 
-    def __init__(self, eps: float = 1e-3, *, seed: int = 0) -> None:
+    def __init__(
+        self,
+        eps: float = 1e-3,
+        *,
+        seed: int = 0,
+        max_history: int | None = None,
+    ) -> None:
         """Создаёт трекер конечных разностей для ``Phi_ref``.
 
         Args:
             eps: Шаг конечной разности ``> 0`` (по умолчанию ``1e-3``).
             seed: Начальное зерно детерминированной (ре-)инициализации вектора ``v``.
+            max_history: Максимальная длина внутренней истории ``(ln sigma_k, dt_k)``.
+                ``None`` сохраняет всю историю (совместимость), ``> 0`` включает кольцевой
+                буфер ``deque(maxlen=max_history)``, ``0`` полностью отключает накопление
+                (для внешнего кольцевого буфера со строгим ``O(1)`` RAM).
         """
         if isinstance(eps, bool) or not isinstance(eps, (int, float)) or not math.isfinite(eps) or eps <= 0.0:
             raise ValueError(f"Параметр eps должен быть конечным числом > 0, получено: {eps!r}")
+        if max_history is not None and (
+            isinstance(max_history, bool) or not isinstance(max_history, int) or max_history < 0
+        ):
+            raise ValueError(
+                f"Параметр max_history должен быть None или int >= 0, получено: {max_history!r}"
+            )
         self.eps = float(eps)
+        self.max_history = max_history
         self._seed = int(seed)
         self._reinit_count = 0
         self._v: Tensor | None = None
-        self._log_sigmas: list[float] = []
-        self._dts: list[float] = []
+        if max_history is not None and max_history > 0:
+            self._log_sigmas: list[float] | deque[float] = deque(maxlen=max_history)
+            self._dts: list[float] | deque[float] = deque(maxlen=max_history)
+        else:
+            self._log_sigmas = []
+            self._dts = []
 
     @property
     def direction(self) -> Tensor | None:
@@ -174,22 +196,32 @@ class OneStepFDFTLE:
         log_sigma_k = _safe_float(float(np.mean(log_vals)), _LOG_NORM_FLOOR)
         dt_clean = torch.nan_to_num(dt_f, nan=0.0, posinf=_DT_MAX_SEC, neginf=0.0).clamp(0.0, _DT_MAX_SEC)
         dt_val = _safe_float(float(dt_clean.mean().item()), 0.0)
-        self._log_sigmas.append(log_sigma_k)
-        self._dts.append(dt_val)
+        if self.max_history != 0:
+            self._log_sigmas.append(log_sigma_k)
+            self._dts.append(dt_val)
         return log_sigma_k
 
     def estimate_ftle(self, window_len: int | None = None) -> float:
-        """Возвращает скользящий ``sum(ln sigma_hat_k) / sum(dt_k)``."""
+        """Возвращает скользящий ``sum(ln sigma_hat_k) / sum(dt_k)``.
+
+        Raises:
+            ValueError: Если внутренняя история отключена (``max_history == 0``)
+                или передан некорректный ``window_len``.
+        """
+        if self.max_history == 0:
+            raise ValueError("История FTLE отключена (max_history=0).")
         if not self._log_sigmas:
             return 0.0
+        sigmas_all = list(self._log_sigmas)
+        dts_all = list(self._dts)
         if window_len is not None:
             if isinstance(window_len, bool) or not isinstance(window_len, int) or window_len <= 0:
                 raise ValueError(f"Параметр window_len должен быть None или int > 0, получено: {window_len!r}")
-            sigmas = self._log_sigmas[-window_len:]
-            dts = self._dts[-window_len:]
+            sigmas = sigmas_all[-window_len:]
+            dts = dts_all[-window_len:]
         else:
-            sigmas = self._log_sigmas
-            dts = self._dts
+            sigmas = sigmas_all
+            dts = dts_all
         total_dt = float(sum(dts))
         if not math.isfinite(total_dt) or total_dt <= 0.0:
             return 0.0
