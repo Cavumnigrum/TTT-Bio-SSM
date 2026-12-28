@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+import math
 from pathlib import Path
 
 import numpy as np
@@ -168,7 +169,10 @@ class StanfordCovidAdapter:
             n_rows, cols = read_tabular_file(path)
             if n_rows == 0:
                 continue
-            t_sec, cols = sort_by_time(extract_time_column(cols, n_rows, default_dt_sec=300.0), cols)
+            t_sec, cols = sort_by_time(
+                extract_time_column(cols, n_rows, default_dt_sec=300.0, context=str(path)),
+                cols,
+            )
             x_num = extract_allowlisted_channels(cols, _STANFORD_ALLOWLIST, n_rows)
 
             u_extra = np.full((n_rows, 4), np.nan, dtype=np.float32)
@@ -198,18 +202,30 @@ class TolifeCopdAdapter:
         self.dt_target_sec = dt_target_sec
 
     def _load_register(self) -> dict[str, list[float]]:
-        """Читает официальный реестр обострений при его наличии."""
+        """Рекурсивно ищет и валидирует реестры обострений в директории датасета."""
         register: dict[str, list[float]] = {}
-        for name in _TOLIFE_REGISTER_NAMES:
-            reg_path = self._root_dir / name
-            if not reg_path.exists():
-                continue
-            for row in read_string_rows(reg_path):
+        reg_paths = [
+            path
+            for path in iter_tabular_files(self._root_dir, suffixes=(".csv",))
+            if path.name.lower() in _TOLIFE_REGISTER_NAMES
+        ]
+        for reg_path in reg_paths:
+            for row_idx, row in enumerate(read_string_rows(reg_path), start=2):
                 sid = row.get("subject_id", "")
                 raw_time = row.get("event_time_sec", "")
                 if not sid or not raw_time:
                     continue
-                register.setdefault(sid, []).append(float(raw_time))
+                try:
+                    ev_time = float(raw_time)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Некорректное event_time_sec={raw_time!r} в {reg_path}:{row_idx}."
+                    ) from exc
+                if not math.isfinite(ev_time):
+                    raise ValueError(
+                        f"Неконечное event_time_sec={raw_time!r} в {reg_path}:{row_idx}."
+                    )
+                register.setdefault(sid, []).append(ev_time)
         return register
 
     def iter_subjects(self) -> Iterator[tuple[RawSubjectStream, list[ClinicalEventRecord]]]:
@@ -219,7 +235,10 @@ class TolifeCopdAdapter:
             n_rows, cols = read_tabular_file(path)
             if n_rows == 0:
                 continue
-            t_sec, cols = sort_by_time(extract_time_column(cols, n_rows, default_dt_sec=86400.0), cols)
+            t_sec, cols = sort_by_time(
+                extract_time_column(cols, n_rows, default_dt_sec=86400.0, context=str(path)),
+                cols,
+            )
             x_num = extract_allowlisted_channels(cols, _TOLIFE_ALLOWLIST, n_rows)
             sid = path.stem
 
@@ -252,7 +271,10 @@ class PerHeartAdapter:
             n_rows, cols = read_tabular_file(path)
             if n_rows == 0:
                 continue
-            t_sec, cols = sort_by_time(extract_time_column(cols, n_rows, default_dt_sec=300.0), cols)
+            t_sec, cols = sort_by_time(
+                extract_time_column(cols, n_rows, default_dt_sec=300.0, context=str(path)),
+                cols,
+            )
             x_num = extract_allowlisted_channels(cols, _PERHEART_ALLOWLIST, n_rows)
             sid = path.stem
             events = _extract_perheart_events(sid, t_sec, cols)
@@ -277,7 +299,10 @@ class MySeizureGaugeAdapter:
             n_rows, cols = read_tabular_file(path)
             if n_rows == 0:
                 continue
-            t_sec, cols = sort_by_time(extract_time_column(cols, n_rows, default_dt_sec=300.0), cols)
+            t_sec, cols = sort_by_time(
+                extract_time_column(cols, n_rows, default_dt_sec=300.0, context=str(path)),
+                cols,
+            )
             x_num = extract_allowlisted_channels(cols, _SEIZURE_ALLOWLIST, n_rows)
             sid = path.stem
             seizure_col = find_column(cols, ("seizure", "eeg_seizure", "seizure_onset"))
@@ -303,7 +328,10 @@ class WichersCSDAdapter:
             n_rows, cols = read_tabular_file(path)
             if n_rows == 0:
                 continue
-            t_sec, cols = sort_by_time(extract_time_column(cols, n_rows, default_dt_sec=86400.0), cols)
+            t_sec, cols = sort_by_time(
+                extract_time_column(cols, n_rows, default_dt_sec=86400.0, context=str(path)),
+                cols,
+            )
             x_num = extract_allowlisted_channels(cols, _WICHERS_ALLOWLIST, n_rows)
             sid = path.stem
             tr_col = find_column(cols, ("phase_transition", "relapse", "transition"))
@@ -329,7 +357,10 @@ class BigIdeasGlycemicAdapter:
             n_rows, cols = read_tabular_file(path)
             if n_rows == 0:
                 continue
-            t_sec, cols = sort_by_time(extract_time_column(cols, n_rows, default_dt_sec=300.0), cols)
+            t_sec, cols = sort_by_time(
+                extract_time_column(cols, n_rows, default_dt_sec=300.0, context=str(path)),
+                cols,
+            )
             x_num = extract_allowlisted_channels(cols, _BIG_IDEAS_ALLOWLIST, n_rows)
             sid = path.stem
 
@@ -385,7 +416,10 @@ class WearablePretrainAdapter:
             n_rows, cols = read_tabular_file(path)
             if n_rows == 0:
                 continue
-            t_sec, cols = sort_by_time(extract_time_column(cols, n_rows, default_dt_sec=60.0), cols)
+            t_sec, cols = sort_by_time(
+                extract_time_column(cols, n_rows, default_dt_sec=60.0, context=str(path)),
+                cols,
+            )
             x_num = extract_allowlisted_channels(cols, self._channel_allowlist, n_rows)
             yield RawSubjectStream(subject_id=path.stem, t_sec=t_sec, x_num=x_num), []
 

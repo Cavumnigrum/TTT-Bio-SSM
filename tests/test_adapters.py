@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from scipy import stats
@@ -27,14 +30,17 @@ from medaittt.shards.adapters import (
     compile_adapter_to_shard,
     compute_circadian_fourier,
     compute_delta_num,
+    resample_stream_to_tokens,
     resample_waveform_window,
 )
+from medaittt.shards.adapters.base import extract_time_column, read_tabular_file
 from medaittt.shards.io import TokenShardReader
 from medaittt.shards.schema import (
     EXO_DIM,
     NUM_CHANNELS,
     WAVE_CHANNELS,
     WAVE_SAMPLES,
+    ClinicalEventRecord,
     read_events_parquet,
 )
 
@@ -118,7 +124,7 @@ def test_compile_adapter_sparse_waves_roundtrip(tmp_path: Path) -> None:
         tier = "tier0"
         is_eval_only = False
 
-        def iter_subjects(self):
+        def iter_subjects(self) -> Iterator[tuple[RawSubjectStream, list[ClinicalEventRecord]]]:
             yield (
                 RawSubjectStream(
                     subject_id="w0",
@@ -254,10 +260,16 @@ def test_vitaldb_adapter_hides_abp_and_applies_induction_censor_rule(tmp_path: P
     assert events["case_002"].censor_time_sec == 2400.0
 
     data = _read_all_subject_arrays(shard_dir)
-    for sid in ("case_001", "case_002"):
+    for sid, forbidden_markers in (
+        ("case_001", (555555.0, 58.0, 80.0)),
+        ("case_002", (444444.0, 60.0, 78.0)),
+    ):
         _t, x_num, _m_num, _delta, u_exo = data[sid]
         assert np.max(np.abs(x_num)) < 1000.0
         assert np.max(np.abs(u_exo)) < 10.0
+        for marker in forbidden_markers:
+            assert np.all(x_num != marker)
+            assert np.all(u_exo != marker)
 
 
 def test_perheart_and_big_ideas_hide_targets_and_emit_events(tmp_path: Path) -> None:
@@ -352,7 +364,10 @@ def test_auricle_and_remaining_open_access_adapters(tmp_path: Path) -> None:
     assert set(hemo_table.column_names) == {"subject_id", "t_sec", "SV", "CO", "SVR", "hf_label"}
     assert hemo_table.num_rows == 2
     au_data = _read_all_subject_arrays(au_shard)
-    assert np.max(np.abs(au_data["au_01"][1])) < 500.0
+    au_x = au_data["au_01"][1]
+    assert np.max(np.abs(au_x)) < 500.0
+    for marker in (70.5, 69.0, 5.1, 5.0, 1200.0, 1220.0, 1.0):
+        assert np.all(au_x != marker)
 
     # Stanford COVID
     sc_dir = tmp_path / "stanford"
@@ -447,3 +462,170 @@ def test_auricle_and_remaining_open_access_adapters(tmp_path: Path) -> None:
     assert mimic_adapter.is_eval_only is False
     mimic_shard = compile_adapter_to_shard(mimic_adapter, tmp_path / "mimic_shard", write_events=True)
     assert read_events_parquet(mimic_shard / "events.parquet") == []
+
+
+def test_binning_wave_collision_prefers_latest_time_and_rejects_bad_indices() -> None:
+    """Проверяет выбор последнего по времени окна при коллизии, лимит бинов и валидацию wave_indices."""
+    t_sec = np.array([10.0, 0.0, 50.0], dtype=np.float64)
+    x_num = np.array(
+        [
+            [10.0] * NUM_CHANNELS,
+            [2.0] * NUM_CHANNELS,
+            [6.0] * NUM_CHANNELS,
+        ],
+        dtype=np.float32,
+    )
+    waves = np.stack(
+        [
+            np.full((WAVE_CHANNELS, WAVE_SAMPLES), 1.0, dtype=np.float32),
+            np.full((WAVE_CHANNELS, WAVE_SAMPLES), 2.0, dtype=np.float32),
+        ],
+        axis=0,
+    )
+    # Индекс 0 (t=10.0) должен победить индекс 1 (t=0.0), даже стоя раньше в wave_indices.
+    stream = RawSubjectStream(
+        subject_id="bin_s",
+        t_sec=t_sec,
+        x_num=x_num,
+        waves=waves,
+        wave_indices=np.array([0, 1], dtype=np.int64),
+    )
+    tokens, out_waves, out_idx = resample_stream_to_tokens(stream, dt_target_sec=30.0)
+    assert tokens.shape[0] == 2
+    assert tokens["x_num"][0, 0] == pytest.approx(6.0)
+    assert tokens["x_num"][1, 0] == pytest.approx(6.0)
+    assert out_waves is not None and out_idx is not None
+    assert out_idx.tolist() == [0]
+    np.testing.assert_allclose(out_waves[0].astype(np.float32), 1.0, atol=1e-3)
+
+    # Огромный разрыв при keep_empty_bins=True обязан отклоняться ValueError.
+    huge_stream = RawSubjectStream(
+        subject_id="huge_s",
+        t_sec=np.array([0.0, 1e9], dtype=np.float64),
+        x_num=np.ones((2, NUM_CHANNELS), dtype=np.float32),
+    )
+    with pytest.raises(ValueError):
+        resample_stream_to_tokens(huge_stream, dt_target_sec=1.0, keep_empty_bins=True)
+
+    # Невалидные wave_indices отклоняются до индексации.
+    bad_streams = [
+        RawSubjectStream(
+            subject_id="neg",
+            t_sec=np.array([0.0, 10.0]),
+            x_num=np.ones((2, NUM_CHANNELS), dtype=np.float32),
+            waves=waves[:1],
+            wave_indices=np.array([-1], dtype=np.int64),
+        ),
+        RawSubjectStream(
+            subject_id="dup",
+            t_sec=np.array([0.0, 10.0]),
+            x_num=np.ones((2, NUM_CHANNELS), dtype=np.float32),
+            waves=waves,
+            wave_indices=np.array([0, 0], dtype=np.int64),
+        ),
+        RawSubjectStream(
+            subject_id="empty_w",
+            t_sec=np.array([0.0, 10.0]),
+            x_num=np.ones((2, NUM_CHANNELS), dtype=np.float32),
+            waves=np.empty((0, WAVE_CHANNELS, WAVE_SAMPLES), dtype=np.float32),
+            wave_indices=np.array([0], dtype=np.int64),
+        ),
+    ]
+    for bad in bad_streams:
+        with pytest.raises(ValueError):
+            resample_stream_to_tokens(bad, dt_target_sec=30.0)
+
+
+def test_vitaldb_edge_cases_short_hypo_gap_boundary_and_no_raw_abp(tmp_path: Path) -> None:
+    """Проверяет < 60 с, границу 900 с, разрыв строк и отсутствие реакции на сырой ABP."""
+    raw_dir = tmp_path / "vitaldb_edges"
+    raw_dir.mkdir(parents=True)
+
+    # Эпизод < 60 с (0 и 30 с), разрыв между 100 и 500 с, вазопрессор ровно на 900 с.
+    (raw_dir / "short_and_gap.csv").write_text(
+        "t_sec,HR,MAP,vasopressor\n"
+        "0,70,58,0\n"
+        "30,70,58,0\n"
+        "60,70,80,0\n"
+        "100,70,55,0\n"
+        "500,70,55,0\n"
+        "900,70,82,1\n",
+        encoding="utf-8",
+    )
+    # Только сырой ABP без MAP не должен порождать событие гипотензии.
+    (raw_dir / "raw_abp_only.csv").write_text(
+        "t_sec,HR,ABP\n"
+        "0,70,40\n"
+        "30,70,40\n"
+        "60,70,40\n"
+        "90,70,40\n",
+        encoding="utf-8",
+    )
+
+    shard_dir = compile_adapter_to_shard(VitalDBAdapter(raw_dir), tmp_path / "v_edge_shard", write_events=True)
+    assert read_events_parquet(shard_dir / "events.parquet") == []
+
+
+def test_time_validation_nested_tolife_register_and_parquet_bool_handling(tmp_path: Path) -> None:
+    """Проверяет отказ на битом времени, вложенный реестр Tolife и обработку Parquet."""
+    # 1. NaN в t_sec и в ICULOS должны вызывать ValueError, а не подмену на arange.
+    with pytest.raises(ValueError):
+        extract_time_column({"t_sec": np.array([0.0, float("nan"), 60.0])}, n_rows=3, context="unit")
+
+    cinc_dir = tmp_path / "bad_cinc"
+    cinc_dir.mkdir()
+    (cinc_dir / "bad.psv").write_text(
+        "HR|ICULOS|SepsisLabel\n80|1|0\n82|NaN|0\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError):
+        list(CinC2019Adapter(cinc_dir).iter_subjects())
+
+    # 2. Вложенный реестр Tolife + ошибка на inf в event_time_sec.
+    tl_nested = tmp_path / "tolife_nested"
+    (tl_nested / "subjects").mkdir(parents=True)
+    (tl_nested / "meta").mkdir(parents=True)
+    (tl_nested / "subjects" / "c1.csv").write_text(
+        "t_sec,SHRI,BRI,PRVI,MI\n0,1.0,1.0,0.5,0.2\n86400,1.1,1.2,0.4,0.1\n",
+        encoding="utf-8",
+    )
+    (tl_nested / "meta" / "exacerbations_register.csv").write_text(
+        "subject_id,event_time_sec\nc1,86400\n",
+        encoding="utf-8",
+    )
+    tl_shard = compile_adapter_to_shard(TolifeCopdAdapter(tl_nested), tmp_path / "tl_nested_shard")
+    tl_ev = read_events_parquet(tl_shard / "events.parquet")
+    assert len(tl_ev) == 1 and tl_ev[0].subject_id == "c1" and tl_ev[0].event_time_sec == 86400.0
+
+    (tl_nested / "meta" / "exacerbations_register.csv").write_text(
+        "subject_id,event_time_sec\nc1,inf\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError):
+        list(TolifeCopdAdapter(tl_nested).iter_subjects())
+
+    # 3. Parquet: bool-колонка исключена, timestamp переведён в секунды, строковый t_sec -> ValueError.
+    pq_ok = tmp_path / "ok.parquet"
+    t0 = datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc)
+    t1 = datetime(2026, 1, 1, 0, 5, tzinfo=timezone.utc)
+    pq.write_table(
+        pa.table(
+            {
+                "timestamp": pa.array([t0, t1], type=pa.timestamp("us", tz="UTC")),
+                "HR": pa.array([70.0, 72.0], type=pa.float64()),
+                "flag": pa.array([True, False], type=pa.bool_()),
+            }
+        ),
+        pq_ok,
+    )
+    n_rows, cols = read_tabular_file(pq_ok)
+    assert n_rows == 2
+    assert "flag" not in cols
+    assert "HR" in cols
+    t_vals = extract_time_column(cols, n_rows)
+    assert (t_vals[1] - t_vals[0]) == pytest.approx(300.0)
+
+    pq_bad_time = tmp_path / "bad_time.parquet"
+    pq.write_table(pa.table({"t_sec": ["a", "b"], "HR": [70.0, 72.0]}), pq_bad_time)
+    with pytest.raises(ValueError):
+        read_tabular_file(pq_bad_time)

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 import numpy as np
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 from medaittt.shards.io import TokenShardWriter
@@ -29,7 +30,12 @@ CIRCADIAN_PERIOD_SEC: float = 86400.0
 CIRCADIAN_HARMONICS: int = 4
 TARGET_WAVE_FS_HZ: float = 32.0
 _FLOAT16_LIMIT: float = 65504.0
+_MAX_EMPTY_BINS: int = 2_000_000
 _MISSING_TEXT_TOKENS: frozenset[str] = frozenset({"", "na", "nan", "null", "none"})
+_TIME_COL_CANDIDATES: tuple[str, ...] = ("t_sec", "time_sec", "timestamp_sec", "timestamp", "time")
+_PROTECTED_TIME_COL_NAMES: frozenset[str] = frozenset(
+    name.lower() for name in (*_TIME_COL_CANDIDATES, "iculos")
+)
 
 
 @dataclass(frozen=True)
@@ -239,15 +245,56 @@ def _normalize_exo(
     return u_exo, m_exo
 
 
-def _nanmean_safe(values: np.ndarray) -> np.ndarray:
-    """Вычисляет среднее по оси 0 с сохранением NaN для полностью пустых столбцов."""
-    finite = np.isfinite(values)
-    counts = finite.sum(axis=0)
-    safe = np.where(finite, values, 0.0).sum(axis=0)
-    out = np.full(values.shape[1], np.nan, dtype=np.float64)
-    nonzero = counts > 0
-    out[nonzero] = safe[nonzero] / counts[nonzero]
+def _group_nanmean(
+    values: np.ndarray,
+    row_to_group: np.ndarray,
+    n_groups: int,
+) -> np.ndarray:
+    """Вычисляет среднее с учётом NaN по группам за O(N) без квадратичных циклов."""
+    arr = np.asarray(values, dtype=np.float64)
+    finite = np.isfinite(arr)
+    safe = np.where(finite, arr, 0.0)
+    out_shape = (n_groups, *arr.shape[1:])
+    sums = np.zeros(out_shape, dtype=np.float64)
+    counts = np.zeros(out_shape, dtype=np.int64)
+    np.add.at(sums, row_to_group, safe)
+    np.add.at(counts, row_to_group, finite.astype(np.int64))
+    out = np.full(out_shape, np.nan, dtype=np.float64)
+    np.divide(sums, counts, out=out, where=counts > 0)
     return out
+
+
+def _validate_wave_indices(
+    wave_indices: np.ndarray | None,
+    k_waves: int,
+    n_raw_tokens: int,
+) -> np.ndarray | None:
+    """Проверяет индексы волновых окон до любых операций индексации."""
+    if k_waves == 0:
+        if wave_indices is not None and np.asarray(wave_indices).size > 0:
+            raise ValueError("Нельзя передавать непустой wave_indices при нулевом числе волновых окон.")
+        return None
+    if wave_indices is None:
+        if k_waves == n_raw_tokens:
+            return None
+        raise ValueError("Для разреженных волн необходимо явно передать wave_indices.")
+
+    idx = np.asarray(wave_indices)
+    if (
+        idx.ndim != 1
+        or idx.dtype == np.bool_
+        or not np.issubdtype(idx.dtype, np.integer)
+    ):
+        raise ValueError("Параметр wave_indices должен быть одномерным целочисленным массивом.")
+    if idx.shape[0] != k_waves:
+        raise ValueError(
+            f"Длина wave_indices ({idx.shape[0]}) должна совпадать с числом волновых окон ({k_waves})."
+        )
+    if np.any(idx < 0) or np.any(idx >= n_raw_tokens):
+        raise ValueError(f"Индексы wave_indices выходят за границы [0, {n_raw_tokens}).")
+    if np.unique(idx).shape[0] != k_waves:
+        raise ValueError("Массив wave_indices содержит дублирующиеся индексы.")
+    return idx.astype(np.int64, copy=False)
 
 
 def _bin_stream(
@@ -259,6 +306,7 @@ def _bin_stream(
     dt_target_sec: float,
     keep_empty_bins: bool,
     wave_indices: np.ndarray | None,
+    max_bins: int = _MAX_EMPTY_BINS,
 ) -> tuple[
     np.ndarray,
     np.ndarray,
@@ -268,52 +316,85 @@ def _bin_stream(
     np.ndarray | None,
     np.ndarray | None,
 ]:
-    """Агрегирует поток по временным бинам фиксированной ширины dt_target_sec."""
+    """Агрегирует поток по временным бинам ширины dt_target_sec за O(N)."""
     if not np.isfinite(dt_target_sec) or dt_target_sec <= 0.0:
         raise ValueError(f"Параметр dt_target_sec должен быть положительным, получено: {dt_target_sec}.")
 
     t0 = float(t_sec[0])
     bin_ids = np.floor((t_sec - t0) / dt_target_sec).astype(np.int64)
     n_bins_total = int(bin_ids[-1]) + 1
-    active_bins = np.arange(n_bins_total, dtype=np.int64) if keep_empty_bins else np.unique(bin_ids)
-    n_out = active_bins.shape[0]
-    bin_to_pos = {int(b): pos for pos, b in enumerate(active_bins.tolist())}
+    if keep_empty_bins and n_bins_total > max_bins:
+        raise ValueError(
+            f"Число бинов ({n_bins_total}) превышает безопасный лимит max_bins={max_bins}."
+        )
 
-    out_t = t0 + active_bins.astype(np.float64) * dt_target_sec
-    out_x = np.full((n_out, NUM_CHANNELS), np.nan, dtype=np.float32)
-    out_sqi = np.full(n_out, np.nan, dtype=np.float32) if sqi is not None else None
-    out_u = np.full((n_out, u_exo.shape[1]), np.nan, dtype=np.float32) if u_exo is not None else None
-    out_m = np.full((n_out, EXO_MASK_DIM), np.nan, dtype=np.float32) if m_exo is not None else None
+    # Сортируем по bin_ids на случай float-границ и группируем за один проход O(N).
+    if np.any(np.diff(bin_ids) < 0):
+        b_order = np.argsort(bin_ids, kind="mergesort")
+        sorted_bins = bin_ids[b_order]
+        inv_b = np.empty_like(b_order)
+        inv_b[b_order] = np.arange(b_order.shape[0])
+        x_g = x_num[b_order]
+        sqi_g = None if sqi is None else sqi[b_order]
+        u_g = None if u_exo is None else u_exo[b_order]
+        m_g = None if m_exo is None else m_exo[b_order]
+    else:
+        sorted_bins = bin_ids
+        inv_b = None
+        x_g, sqi_g, u_g, m_g = x_num, sqi, u_exo, m_exo
 
-    for b in np.unique(bin_ids):
-        pos = bin_to_pos[int(b)]
-        rows = bin_ids == b
-        out_x[pos] = _nanmean_safe(x_num[rows]).astype(np.float32)
-        if out_sqi is not None and sqi is not None:
-            sqi_slice = sqi[rows]
-            finite_sqi = sqi_slice[np.isfinite(sqi_slice)]
-            if finite_sqi.size > 0:
-                out_sqi[pos] = float(np.mean(finite_sqi))
-        if out_u is not None and u_exo is not None:
-            out_u[pos] = _nanmean_safe(u_exo[rows]).astype(np.float32)
-        if out_m is not None and m_exo is not None:
-            out_m[pos] = _nanmean_safe(m_exo[rows]).astype(np.float32)
+    change_points = np.flatnonzero(np.diff(sorted_bins) > 0) + 1
+    starts = np.concatenate(([0], change_points))
+    unique_bins = sorted_bins[starts]
+    n_groups = unique_bins.shape[0]
+    ends = np.concatenate((change_points, [sorted_bins.shape[0]]))
+    row_to_group = np.repeat(np.arange(n_groups, dtype=np.int64), ends - starts)
+
+    grp_x = _group_nanmean(x_g, row_to_group, n_groups).astype(np.float32)
+    grp_sqi = None if sqi_g is None else _group_nanmean(sqi_g, row_to_group, n_groups).astype(np.float32)
+    grp_u = None if u_g is None else _group_nanmean(u_g, row_to_group, n_groups).astype(np.float32)
+    grp_m = None if m_g is None else _group_nanmean(m_g, row_to_group, n_groups).astype(np.float32)
+
+    if keep_empty_bins:
+        out_t = t0 + np.arange(n_bins_total, dtype=np.float64) * dt_target_sec
+        out_x = np.full((n_bins_total, NUM_CHANNELS), np.nan, dtype=np.float32)
+        out_x[unique_bins] = grp_x
+        out_sqi = None
+        if grp_sqi is not None:
+            out_sqi = np.full(n_bins_total, np.nan, dtype=np.float32)
+            out_sqi[unique_bins] = grp_sqi
+        out_u = None
+        if grp_u is not None and u_exo is not None:
+            out_u = np.full((n_bins_total, u_exo.shape[1]), np.nan, dtype=np.float32)
+            out_u[unique_bins] = grp_u
+        out_m = None
+        if grp_m is not None:
+            out_m = np.full((n_bins_total, EXO_MASK_DIM), np.nan, dtype=np.float32)
+            out_m[unique_bins] = grp_m
+    else:
+        out_t = t0 + unique_bins.astype(np.float64) * dt_target_sec
+        out_x, out_sqi, out_u, out_m = grp_x, grp_sqi, grp_u, grp_m
 
     if wave_indices is None:
         return out_t, out_x, out_sqi, out_u, out_m, None, None
 
-    # При коллизии нескольких окон внутри одного бина сохраняем наиболее свежее окно.
-    kept_by_pos: dict[int, int] = {}
+    # При коллизии нескольких окон внутри одного бина выбираем окно с максимальным t_sec.
+    kept_by_pos: dict[int, tuple[float, int]] = {}
     for wave_row, old_tok_idx in enumerate(wave_indices.tolist()):
-        new_pos = bin_to_pos[int(bin_ids[old_tok_idx])]
-        kept_by_pos[new_pos] = wave_row
+        grp_pos = int(row_to_group[old_tok_idx if inv_b is None else int(inv_b[old_tok_idx])])
+        new_pos = int(unique_bins[grp_pos]) if keep_empty_bins else grp_pos
+        tok_time = float(t_sec[old_tok_idx])
+        prev = kept_by_pos.get(new_pos)
+        if prev is None or tok_time >= prev[0]:
+            kept_by_pos[new_pos] = (tok_time, wave_row)
     new_positions = np.array(sorted(kept_by_pos.keys()), dtype=np.int64)
-    keep_wave_rows = np.array([kept_by_pos[int(pos)] for pos in new_positions], dtype=np.int64)
+    keep_wave_rows = np.array([kept_by_pos[int(pos)][1] for pos in new_positions], dtype=np.int64)
     return out_t, out_x, out_sqi, out_u, out_m, new_positions, keep_wave_rows
 
 
 def _prepare_stream_waves(
     stream: RawSubjectStream,
+    validated_indices: np.ndarray | None,
     n_tokens: int,
     order_inv: np.ndarray | None,
     keep_wave_rows: np.ndarray | None,
@@ -321,32 +402,22 @@ def _prepare_stream_waves(
 ) -> tuple[np.ndarray | None, np.ndarray | None]:
     """Приводит волновые окна субъекта к формату (K, 4, 320) float16 и согласованным индексам."""
     if stream.waves is None:
-        if stream.wave_indices is not None:
-            raise ValueError("Нельзя указывать wave_indices при waves=None.")
         return None, None
 
     raw_waves = np.asarray(stream.waves, dtype=np.float64)
-    if raw_waves.ndim != 3:
-        raise ValueError(f"Ожидался трёхмерный массив waves (K, C, L), получено: {raw_waves.shape}.")
     k_waves = int(raw_waves.shape[0])
     if k_waves == 0:
         return None, None
 
-    if stream.wave_indices is not None:
-        w_idx = np.asarray(stream.wave_indices, dtype=np.int64)
-        if w_idx.ndim != 1 or w_idx.shape[0] != k_waves:
-            raise ValueError("Длина wave_indices должна совпадать с числом волновых окон.")
-        if order_inv is not None:
-            w_idx = order_inv[w_idx]
-    elif k_waves == len(stream.t_sec):
-        w_idx = order_inv.copy() if order_inv is not None else np.arange(k_waves, dtype=np.int64)
+    if validated_indices is not None:
+        w_idx = order_inv[validated_indices] if order_inv is not None else validated_indices
     else:
-        raise ValueError("Для разреженных волн необходимо явно передать wave_indices.")
+        w_idx = order_inv.copy() if order_inv is not None else np.arange(k_waves, dtype=np.int64)
 
     if mapped_indices is not None and keep_wave_rows is not None:
         raw_waves = raw_waves[keep_wave_rows]
         w_idx = mapped_indices
-    elif len(w_idx) == n_tokens and stream.wave_indices is None:
+    elif validated_indices is None and len(w_idx) == n_tokens:
         # Плотный поток с сортировкой по времени переупорядочивает сами волны.
         sort_by_pos = np.argsort(w_idx)
         raw_waves = raw_waves[sort_by_pos]
@@ -364,7 +435,7 @@ def _prepare_stream_waves(
 
     if np.any(w_idx < 0) or np.any(w_idx >= n_tokens):
         raise ValueError("Индексы волновых окон выходят за границы сформированной траектории.")
-    if stream.wave_indices is None and raw_waves.shape[0] == n_tokens:
+    if validated_indices is None and raw_waves.shape[0] == n_tokens:
         return out_waves, None
     return out_waves, w_idx
 
@@ -402,6 +473,22 @@ def resample_stream_to_tokens(
     if sqi_raw is not None and sqi_raw.shape != (t_raw.shape[0],):
         raise ValueError(f"Ожидалась форма sqi (N,), получено: {sqi_raw.shape}.")
 
+    validated_wave_indices: np.ndarray | None = None
+    if stream.waves is None:
+        if stream.wave_indices is not None:
+            raise ValueError("Нельзя указывать wave_indices при waves=None.")
+    else:
+        raw_waves_check = np.asarray(stream.waves)
+        if raw_waves_check.ndim != 3:
+            raise ValueError(
+                f"Ожидался трёхмерный массив waves (K, C, L), получено: {raw_waves_check.shape}."
+            )
+        validated_wave_indices = _validate_wave_indices(
+            stream.wave_indices,
+            k_waves=int(raw_waves_check.shape[0]),
+            n_raw_tokens=int(t_raw.shape[0]),
+        )
+
     order_inv: np.ndarray | None = None
     u_raw = None if stream.u_exo is None else np.asarray(stream.u_exo, dtype=np.float32)
     m_raw = None if stream.m_exo is None else np.asarray(stream.m_exo, dtype=np.float32)
@@ -422,14 +509,13 @@ def resample_stream_to_tokens(
     keep_wave_rows: np.ndarray | None = None
     if dt_target_sec is not None:
         in_wave_idx = None
-        if stream.waves is not None:
-            in_wave_idx = (
-                np.asarray(stream.wave_indices, dtype=np.int64)
-                if stream.wave_indices is not None
-                else np.arange(len(stream.t_sec), dtype=np.int64)
+        if stream.waves is not None and int(np.asarray(stream.waves).shape[0]) > 0:
+            base_idx = (
+                validated_wave_indices
+                if validated_wave_indices is not None
+                else np.arange(t_raw.shape[0], dtype=np.int64)
             )
-            if order_inv is not None:
-                in_wave_idx = order_inv[in_wave_idx]
+            in_wave_idx = order_inv[base_idx] if order_inv is not None else base_idx
         t_sec, x_num, sqi_arr, u_arr, m_arr, mapped_indices, keep_wave_rows = _bin_stream(
             t_raw,
             x_raw,
@@ -484,6 +570,7 @@ def resample_stream_to_tokens(
 
     waves, wave_indices = _prepare_stream_waves(
         stream,
+        validated_indices=validated_wave_indices,
         n_tokens=n_tokens,
         order_inv=order_inv,
         keep_wave_rows=keep_wave_rows,
@@ -546,6 +633,27 @@ def _parse_float_token(raw: str | None) -> float:
     return float(text)
 
 
+_TIMESTAMP_SCALES: dict[str, float] = {
+    "s": 1.0,
+    "ms": 1e3,
+    "us": 1e6,
+    "ns": 1e9,
+}
+
+
+def _parquet_timestamp_to_seconds(column: pa.ChunkedArray, unit: str) -> np.ndarray:
+    """Конвертирует Arrow timestamp (в т.ч. с tz) в секунды float64 без зависимости от tzdata."""
+    scale = _TIMESTAMP_SCALES.get(unit)
+    if scale is None:
+        raise ValueError(f"Неподдерживаемая единица измерения timestamp: {unit!r}.")
+    # Физическое представление Arrow timestamp уже хранится в UTC от Unix epoch.
+    raw_ints = column.cast(pa.int64()).to_pylist()
+    return np.asarray(
+        [float("nan") if val is None else float(val) / scale for val in raw_ints],
+        dtype=np.float64,
+    )
+
+
 def read_tabular_file(
     path: Path,
     delimiter: str = ",",
@@ -560,7 +668,7 @@ def read_tabular_file(
         Кортеж ``(n_rows, columns)``, где ключи словаря — оригинальные имена столбцов.
 
     Raises:
-        ValueError: Если расширение файла не поддерживается.
+        ValueError: Если расширение файла или тип временной колонки не поддерживается.
     """
     target = Path(path)
     suffix = target.suffix.lower()
@@ -568,15 +676,35 @@ def read_tabular_file(
         table = pq.read_table(target)
         n_rows = int(table.num_rows)
         cols: dict[str, np.ndarray] = {}
-        for name in table.column_names:
-            raw_list = table.column(name).to_pylist()
-            parsed = [
-                float("nan") if val is None else float(val)
-                for val in raw_list
-                if isinstance(val, (int, float)) or val is None
-            ]
-            if len(parsed) == n_rows:
-                cols[name] = np.asarray(parsed, dtype=np.float64)
+        for field in table.schema:
+            name = field.name
+            col_type = field.type
+            is_time_col = name.strip().lower() in _PROTECTED_TIME_COL_NAMES
+
+            # Булевы колонки не должны молча преобразовываться в числовые физиологические каналы.
+            if pa.types.is_boolean(col_type):
+                if is_time_col:
+                    raise ValueError(
+                        f"Временная колонка {name!r} в файле {target} имеет недопустимый тип bool."
+                    )
+                continue
+
+            if pa.types.is_timestamp(col_type):
+                cols[name] = _parquet_timestamp_to_seconds(table.column(name), col_type.unit)
+                continue
+
+            if pa.types.is_integer(col_type) or pa.types.is_floating(col_type):
+                raw_list = table.column(name).to_pylist()
+                cols[name] = np.asarray(
+                    [float("nan") if val is None else float(val) for val in raw_list],
+                    dtype=np.float64,
+                )
+                continue
+
+            if is_time_col:
+                raise ValueError(
+                    f"Временная колонка {name!r} в файле {target} имеет неподдерживаемый тип: {col_type}."
+                )
         return n_rows, cols
 
     if suffix not in {".csv", ".psv", ".tsv"}:
@@ -645,10 +773,24 @@ def extract_time_column(
     cols: dict[str, np.ndarray],
     n_rows: int,
     default_dt_sec: float = 1.0,
+    context: str = "",
 ) -> np.ndarray:
-    """Извлекает временную ось в секундах либо формирует равномерную сетку по умолчанию."""
-    time_col = find_column(cols, ("t_sec", "time_sec", "timestamp_sec", "timestamp", "time"))
-    if time_col is not None and time_col.shape[0] == n_rows and np.all(np.isfinite(time_col)):
+    """Извлекает временную ось в секундах либо строит сетку по умолчанию при её отсутствии.
+
+    Raises:
+        ValueError: Если найденная временная колонка содержит NaN/Inf или неверную длину.
+    """
+    normalized = {name.strip().lower(): (name, arr) for name, arr in cols.items()}
+    for candidate in _TIME_COL_CANDIDATES:
+        hit = normalized.get(candidate)
+        if hit is None:
+            continue
+        col_name, time_col = hit
+        if time_col.shape[0] != n_rows or not np.all(np.isfinite(time_col)):
+            where = f" ({context})" if context else ""
+            raise ValueError(
+                f"Временная колонка {col_name!r}{where} содержит NaN/Inf или не совпадает с числом строк {n_rows}."
+            )
         return time_col.astype(np.float64, copy=True)
     return np.arange(n_rows, dtype=np.float64) * float(default_dt_sec)
 

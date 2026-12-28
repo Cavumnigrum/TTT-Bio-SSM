@@ -31,7 +31,7 @@ _VITALDB_ALLOWLIST: tuple[str, ...] = (
     "ECG_AMP",
     "PI",
 )
-_VITALDB_MAP_CANDIDATES: tuple[str, ...] = ("MAP", "ART_MBP", "ABP_MEAN", "ABP")
+_VITALDB_MAP_CANDIDATES: tuple[str, ...] = ("Solar8000/ART_MBP", "ART_MBP", "MAP", "MBP")
 _VITALDB_VASOPRESSOR_CANDIDATES: tuple[str, ...] = (
     "vasopressor",
     "norepinephrine",
@@ -43,6 +43,7 @@ _VITALDB_VASOPRESSOR_CANDIDATES: tuple[str, ...] = (
 _VITALDB_INDUCTION_SEC: float = 900.0
 _VITALDB_HYPO_THRESHOLD: float = 65.0
 _VITALDB_HYPO_MIN_SEC: float = 60.0
+_VITALDB_MAX_GAP_SEC: float = 30.0
 
 _CINC2019_ALLOWLIST: tuple[str, ...] = ("HR", "O2Sat", "Temp", "SBP", "MAP", "DBP", "Resp")
 
@@ -65,19 +66,24 @@ def _find_sustained_hypo_start(
     map_vals: np.ndarray,
     threshold: float = _VITALDB_HYPO_THRESHOLD,
     min_duration_sec: float = _VITALDB_HYPO_MIN_SEC,
+    max_gap_sec: float = _VITALDB_MAX_GAP_SEC,
 ) -> float | None:
     """Возвращает начало первого непрерывного эпизода MAP < threshold длительностью >= min_duration_sec."""
     start_time: float | None = None
+    prev_time: float | None = None
     for idx in range(t_sec.shape[0]):
         val = map_vals[idx]
         if np.isfinite(val) and val < threshold:
             now = float(t_sec[idx])
-            if start_time is None:
+            # Большой разрыв между строками разрывает непрерывность эпизода гипотензии.
+            if start_time is None or (prev_time is not None and now - prev_time > max_gap_sec):
                 start_time = now
+            prev_time = now
             if now - start_time >= min_duration_sec:
                 return start_time
         else:
             start_time = None
+            prev_time = None
     return None
 
 
@@ -108,15 +114,24 @@ class VitalDBAdapter:
     tier: str = "tier1"
     is_eval_only: bool = True
 
-    def __init__(self, root_dir: Path, dt_target_sec: float | None = None) -> None:
+    def __init__(
+        self,
+        root_dir: Path,
+        dt_target_sec: float | None = None,
+        max_gap_sec: float = _VITALDB_MAX_GAP_SEC,
+    ) -> None:
         """Создаёт адаптер над локальной директорией файлов VitalDB.
 
         Args:
             root_dir: Путь к локальной папке с CSV/Parquet записями операций.
             dt_target_sec: Необязательный шаг биннинга в секундах (по умолчанию без ресемплинга).
+            max_gap_sec: Максимальный допустимый разрыв между соседними отсчётами гипотензии в секундах.
         """
+        if not np.isfinite(max_gap_sec) or max_gap_sec <= 0.0:
+            raise ValueError(f"Параметр max_gap_sec должен быть положительным, получено: {max_gap_sec}.")
         self._root_dir = Path(root_dir)
         self.dt_target_sec = dt_target_sec
+        self._max_gap_sec = float(max_gap_sec)
 
     def iter_subjects(self) -> Iterator[tuple[RawSubjectStream, list[ClinicalEventRecord]]]:
         """Читает операции, формируя неинвазивные входы и скрытые события гипотензии."""
@@ -124,7 +139,10 @@ class VitalDBAdapter:
             n_rows, cols = read_tabular_file(path)
             if n_rows == 0:
                 continue
-            t_sec, cols = sort_by_time(extract_time_column(cols, n_rows, default_dt_sec=30.0), cols)
+            t_sec, cols = sort_by_time(
+                extract_time_column(cols, n_rows, default_dt_sec=30.0, context=str(path)),
+                cols,
+            )
             x_num = extract_allowlisted_channels(cols, _VITALDB_ALLOWLIST, n_rows)
 
             sid = path.stem
@@ -134,7 +152,7 @@ class VitalDBAdapter:
             hypo_t = (
                 None
                 if map_col is None
-                else _find_sustained_hypo_start(t_sec, map_col)
+                else _find_sustained_hypo_start(t_sec, map_col, max_gap_sec=self._max_gap_sec)
             )
             censor_t = _find_first_therapeutic_vasopressor(t_sec, cols)
 
@@ -186,7 +204,11 @@ class CinC2019Adapter:
                 continue
 
             iculos = find_column(cols, ("ICULOS",))
-            if iculos is not None and iculos.shape[0] == n_rows and np.all(np.isfinite(iculos)):
+            if iculos is not None:
+                if iculos.shape[0] != n_rows or not np.all(np.isfinite(iculos)):
+                    raise ValueError(
+                        f"Временная колонка 'ICULOS' ({path}) содержит NaN/Inf или не совпадает с числом строк {n_rows}."
+                    )
                 t_sec = (iculos - 1.0) * 3600.0
             else:
                 t_sec = np.arange(n_rows, dtype=np.float64) * 3600.0
@@ -247,7 +269,10 @@ class AuricleAdapter:
             n_rows, cols = read_tabular_file(path)
             if n_rows == 0:
                 continue
-            t_sec, cols = sort_by_time(extract_time_column(cols, n_rows, default_dt_sec=10.0), cols)
+            t_sec, cols = sort_by_time(
+                extract_time_column(cols, n_rows, default_dt_sec=10.0, context=str(path)),
+                cols,
+            )
             x_num = extract_allowlisted_channels(cols, _AURICLE_ALLOWLIST, n_rows)
             sid = path.stem
 
