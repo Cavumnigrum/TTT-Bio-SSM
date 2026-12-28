@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -19,6 +20,8 @@ _INV_SQRT2PI: float = 1.0 / math.sqrt(2.0 * math.pi)
 _DEFAULT_LN_EPS: float = 1e-5
 _NORM_EPS: float = 1e-24
 _LORA_NAMES: tuple[str, ...] = ("U1", "V1", "U2", "V2")
+_SVD_BUFFER_NAMES: tuple[str, ...] = ("u1_init", "v1_init", "u2_init", "v2_init")
+_CSD_RATIO_CUTOFF: float = 38.6
 
 
 def _require_nonneg_finite(name: str, value: float) -> None:
@@ -439,7 +442,17 @@ def _preconditioned_step_tensors(
     r = state.active_rank
     r_max = int(state.U1.shape[1])
     if r == 0:
-        return state.clone()
+        return LoRAFastState(
+            U1=state.U1_init.float().clone(),
+            V1=state.V1_init.float().clone(),
+            U2=state.U2_init.float().clone(),
+            V2=state.V2_init.float().clone(),
+            U1_init=state.U1_init.float().clone(),
+            V1_init=state.V1_init.float().clone(),
+            U2_init=state.U2_init.float().clone(),
+            V2_init=state.V2_init.float().clone(),
+            active_rank=0,
+        )
 
     step_size = lr * gate_g
     delta_acts: list[Tensor] = []
@@ -471,8 +484,8 @@ def _preconditioned_step_tensors(
         init_t = getattr(state, f"{name}_init").float()
         updated_act = init_t[:, :r] + delta_act
         if r < r_max:
-            # Хвостовые столбцы остаются строго неизменными на своих замороженных значениях.
-            new_params.append(torch.cat((updated_act, param_t[:, r:]), dim=1))
+            # Хвостовые столбцы удерживаются на init-значениях, сохраняя инвариант delta_norm <= R_max.
+            new_params.append(torch.cat((updated_act, init_t[:, r:]), dim=1))
         else:
             new_params.append(updated_act)
 
@@ -667,8 +680,9 @@ def compute_plasticity_gate(
 
     err_term = _stable_sigmoid(-kappa_e * (z_nll - z0))
     excess = max(0.0, prev_csd - theta_csd)
-    exponent = -0.5 * (excess / sigma_csd) ** 2
-    csd_term = math.exp(exponent) if exponent > -745.0 else 0.0
+    ratio = excess / sigma_csd
+    # Отсечение до возведения в квадрат исключает OverflowError при экстремальных excess / sigma_csd.
+    csd_term = math.exp(-0.5 * ratio * ratio) if ratio < _CSD_RATIO_CUTOFF else 0.0
     return min(1.0, max(0.0, err_term * csd_term))
 
 
@@ -716,6 +730,20 @@ class ElasticGatedTTTBlock(nn.Module):
         self.register_buffer("u2_init", torch.zeros(d, r, dtype=torch.float32), persistent=True)
         self.register_buffer("v2_init", torch.zeros(h, r, dtype=torch.float32), persistent=True)
 
+    def _apply(self, fn: Callable[[Tensor], Tensor], recurse: bool = True) -> ElasticGatedTTTBlock:
+        """Сохраняет буферы ``u1_init..v2_init`` в FP32 при ``.half()`` / ``.to(dtype=...)``."""
+        saved_fp32 = {
+            name: self._buffers[name].detach().to(dtype=torch.float32)
+            for name in _SVD_BUFFER_NAMES
+            if self._buffers.get(name) is not None
+        }
+        result = super()._apply(fn, recurse=recurse)
+        target_device = self.w1_tilde.device
+        for name, orig in saved_fp32.items():
+            # Переносим только устройство, исключая тихое усечение SVD-базиса до FP16.
+            self._buffers[name] = orig.to(device=target_device, dtype=torch.float32)
+        return result
+
     def install_gradient_svd_basis(
         self,
         u1_init: Tensor,
@@ -726,14 +754,26 @@ class ElasticGatedTTTBlock(nn.Module):
         """Устанавливает ненулевой SVD-базис и компенсирует базовые матрицы ``W_tilde``.
 
         Метод идемпотентен: перед вычитанием нового базиса восстанавливается исходная
-        матрица ``W0 = W_tilde + U_old V_old^T``.
+        матрица ``W0 = W_tilde + U_old V_old^T``. Требует веса ``w1_tilde/w2_tilde`` в FP32/FP64.
 
         Args:
             u1_init: Базис ``U1`` формы ``(ttt_mlp_hidden, lora_max_rank)``.
             v1_init: Базис ``V1`` формы ``(d_model, lora_max_rank)``.
             u2_init: Базис ``U2`` формы ``(d_model, lora_max_rank)``.
             v2_init: Базис ``V2`` формы ``(ttt_mlp_hidden, lora_max_rank)``.
+
+        Raises:
+            ValueError: Если веса ``w1_tilde`` или ``w2_tilde`` приведены к низкой точности (например, FP16),
+                формы не совпадают или базис содержит NaN/Inf.
         """
+        if self.w1_tilde.dtype not in (torch.float32, torch.float64) or self.w2_tilde.dtype not in (
+            torch.float32,
+            torch.float64,
+        ):
+            raise ValueError(
+                "install_gradient_svd_basis требует FP32/FP64 веса w1_tilde и w2_tilde, "
+                f"получено: {self.w1_tilde.dtype}, {self.w2_tilde.dtype}"
+            )
         _validate_lora_shapes(
             u1_init, v1_init, u2_init, v2_init, self.ttt_mlp_hidden, self.d_model, self.lora_max_rank
         )

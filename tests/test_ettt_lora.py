@@ -429,6 +429,23 @@ def test_apply_preconditioned_lora_step_fisher_projection_and_frozen_cols() -> N
     for name in ("U1", "V1", "U2", "V2"):
         assert torch.equal(getattr(frozen, name), getattr(clipped, name))
 
+    # При ненулевом смещении в неактивном хвосте (например, после понижения active_rank)
+    # обновление обязано вернуть хвост в init и удержать полную delta_norm в шаре.
+    dirty_state = _make_lora_state(d_model, hidden_dim, r_max, r_max, gen, init_scale=0.05, delta_scale=0.5)
+    dirty_state.active_rank = active_rank
+    repaired = apply_preconditioned_lora_step(
+        state=dirty_state,
+        grads=grads,
+        fisher_diag=fisher,
+        lr=1.0,
+        gate_g=1.0,
+        beta_fisher=0.5,
+        max_frob_radius=radius,
+    )
+    assert repaired.delta_norm() <= radius + 1e-6
+    for name in ("U1", "V1", "U2", "V2"):
+        assert torch.equal(getattr(repaired, name)[:, active_rank:], getattr(dirty_state, f"{name}_init")[:, active_rank:])
+
 
 def test_compute_plasticity_gate_properties_and_edge_cases() -> None:
     """Проверяет обнуление при низком SQI, монотонность по z_nll/prev_csd и устойчивость к крайним входам."""
@@ -454,6 +471,8 @@ def test_compute_plasticity_gate_properties_and_edge_cases() -> None:
     assert compute_plasticity_gate(mean_sqi=1.0, z_nll=1000.0, prev_csd=0.0) == 0.0
     assert compute_plasticity_gate(mean_sqi=1.0, z_nll=-1000.0, prev_csd=-10.0) == 1.0
     assert compute_plasticity_gate(mean_sqi=1.0, z_nll=0.0, prev_csd=1000.0) == 0.0
+    assert compute_plasticity_gate(mean_sqi=1.0, z_nll=0.0, prev_csd=1e200, sigma_csd=1.0) == 0.0
+    assert compute_plasticity_gate(mean_sqi=1.0, z_nll=0.0, prev_csd=2.5, theta_csd=1.5, sigma_csd=1e-200) == 0.0
 
     with pytest.raises(ValueError, match="sigma_csd"):
         compute_plasticity_gate(mean_sqi=0.8, z_nll=0.0, prev_csd=0.0, sigma_csd=0.0)
@@ -572,7 +591,21 @@ def test_force_fp32_readout_preserves_small_perturbation_and_key_depends_on_dt()
     v_dir = v_dir / v_dir.norm()
     eps = 1e-3
 
+    svd_before_half = {
+        "u1_init": block.u1_init.clone(),
+        "v1_init": block.v1_init.clone(),
+        "u2_init": block.u2_init.clone(),
+        "v2_init": block.v2_init.clone(),
+    }
     block_fp16 = block.half()
+    for name, orig in svd_before_half.items():
+        buf = getattr(block_fp16, name)
+        assert buf.dtype == torch.float32
+        assert torch.equal(buf, orig)
+
+    with pytest.raises(ValueError, match="FP32/FP64"):
+        block_fp16.install_gradient_svd_basis(u1_init, v1_init, u2_init, v2_init)
+
     with torch.no_grad(), torch.amp.autocast(device_type="cpu", dtype=torch.float16):
         y0 = block_fp16.forward_with_state(h_base, ref_state, force_fp32=True)
         y1 = block_fp16.forward_with_state(h_base + eps * v_dir, ref_state, force_fp32=True)
@@ -587,9 +620,10 @@ def test_force_fp32_readout_preserves_small_perturbation_and_key_depends_on_dt()
     u_b = torch.ones(2, EXO_DIM)
     dt_a = torch.full((2,), 30.0)
     dt_b = torch.full((2,), 3600.0)
-    k_a, _t_a = block.float().compute_key_and_target(h_c, h_n, u_a, dt_a)
-    k_u, _t_u = block.compute_key_and_target(h_c, h_n, u_b, dt_a)
-    k_dt, _t_dt = block.compute_key_and_target(h_c, h_n, u_a, dt_b)
+    block_fp32 = block_fp16.float()
+    k_a, _t_a = block_fp32.compute_key_and_target(h_c, h_n, u_a, dt_a)
+    k_u, _t_u = block_fp32.compute_key_and_target(h_c, h_n, u_b, dt_a)
+    k_dt, _t_dt = block_fp32.compute_key_and_target(h_c, h_n, u_a, dt_b)
     assert float((k_u - k_a).abs().max().item()) > 1e-4
     assert float((k_dt - k_a).abs().max().item()) > 1e-4
 
