@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+
 import pytest
 import torch
 from torch import Tensor
@@ -413,3 +415,74 @@ def test_unbatched_seq_and_length_one_edge_cases() -> None:
         )
     with pytest.raises(ValueError):
         model.forward_sequence(_make_token_batch(1, 3, seed=8), modality_dropout_p=1.5)
+
+
+def test_biossm_step_force_fp32_matches_default_and_phi_ref_matches_quantized_fp32() -> None:
+    """Проверяет равенство step(force_fp32) в FP32 и Phi_ref на half() vs тех же весах в FP32."""
+    torch.manual_seed(314)
+    cfg = ModelConfig.tiny()
+    model = MedAITTTModel(cfg).eval()
+    batch_size = 2
+    gen = torch.Generator(device="cpu").manual_seed(2718)
+
+    x_t = torch.randn(batch_size, cfg.d_model, generator=gen)
+    dt_t = torch.full((batch_size,), 75.0)
+    m_obs_t = torch.tensor([1.0, 0.65], dtype=torch.float32)
+    u_exo_t = torch.randn(batch_size, EXO_DIM, generator=gen)
+    h_prev = 0.25 * torch.randn(
+        batch_size, cfg.d_model * cfg.ssm_expand, cfg.n_modes, 2, generator=gen
+    )
+
+    with torch.no_grad():
+        y_def, h_def, a_def = model.ssm_layers[0].step(
+            x_t, dt_t, m_obs_t, u_exo_t, h_prev, force_fp32=False
+        )
+        y_f32, h_f32, a_f32 = model.ssm_layers[0].step(
+            x_t, dt_t, m_obs_t, u_exo_t, h_prev, force_fp32=True
+        )
+    assert torch.equal(y_def, y_f32)
+    assert torch.equal(h_def, h_f32)
+    assert torch.equal(a_def, a_f32)
+
+    # Квантуем веса в FP16 и сравниваем Phi_ref на half()-модели с FP32-копией тех же весов.
+    model_half = copy.deepcopy(model).half().eval()
+    model_half_as_fp32 = copy.deepcopy(model_half).float().eval()
+
+    carry = RecurrentCarry(
+        ssm_states=[
+            0.2 * torch.randn(
+                batch_size, cfg.d_model * cfg.ssm_expand, cfg.n_modes, 2, generator=gen
+            )
+            for _ in range(4)
+        ],
+        prev_x_enc=0.3 * torch.randn(batch_size, cfg.d_model, generator=gen),
+    )
+    flat_h_prev = carry.flatten_states()
+    v_raw = torch.randn_like(flat_h_prev, generator=gen)
+    v_unit = v_raw / v_raw.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+    eps = 1e-3
+    ref_states = (
+        _perturb_fast_state(model.init_fast_states()[0], seed=21, scale=0.15),
+        _perturb_fast_state(model.init_fast_states()[1], seed=22, scale=0.25),
+    )
+
+    with torch.no_grad():
+        out_half_base = model_half.closed_loop_step_phi_ref(
+            flat_h_prev, carry.prev_x_enc, u_exo_t, dt_t, ref_states
+        )
+        out_fp32_base = model_half_as_fp32.closed_loop_step_phi_ref(
+            flat_h_prev, carry.prev_x_enc, u_exo_t, dt_t, ref_states
+        )
+        out_half_pert = model_half.closed_loop_step_phi_ref(
+            flat_h_prev + eps * v_unit, carry.prev_x_enc, u_exo_t, dt_t, ref_states
+        )
+        out_fp32_pert = model_half_as_fp32.closed_loop_step_phi_ref(
+            flat_h_prev + eps * v_unit, carry.prev_x_enc, u_exo_t, dt_t, ref_states
+        )
+
+    assert out_half_base.dtype == torch.float32
+    assert out_half_pert.dtype == torch.float32
+    max_err_base = float((out_half_base - out_fp32_base).abs().max().item())
+    max_err_pert = float((out_half_pert - out_fp32_pert).abs().max().item())
+    assert max_err_base < 1e-6, f"Расхождение Phi_ref half vs quantized FP32 (base): {max_err_base}"
+    assert max_err_pert < 1e-6, f"Расхождение Phi_ref half vs quantized FP32 (pert): {max_err_pert}"

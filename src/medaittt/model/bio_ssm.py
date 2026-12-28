@@ -377,6 +377,7 @@ class BioSSMBlock(nn.Module):
         mode_raw: Tensor,
         m_obs: Tensor,
         u_exo: Tensor,
+        force_fp32: bool = False,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
         """Собирает ``(alpha, omega, B_eff, G_eff, c_re, c_im)`` в FP32."""
         u_f = u_act.float()
@@ -401,7 +402,11 @@ class BioSSMBlock(nn.Module):
         b_raw = torch.stack((b_re, b_im), dim=-1)
 
         u_exo_clean = torch.nan_to_num(u_exo.float(), nan=0.0, posinf=0.0, neginf=0.0)
-        exo_ch = self.exo_proj(u_exo_clean.to(dtype=self.exo_proj.weight.dtype)).float()
+        if force_fp32:
+            # На FP16-весах прямой вызов exo_proj усекает u_exo до half и портит шаг Phi_ref.
+            exo_ch = _linear_fp32(u_exo_clean, self.exo_proj)
+        else:
+            exo_ch = self.exo_proj(u_exo_clean.to(dtype=self.exo_proj.weight.dtype)).float()
         exo_ch = exo_ch.view(*u_exo_clean.shape[:-1], self.inner_dim, 2)
         g_raw = exo_ch.unsqueeze(-2) * self.exo_mode_weight.float()
 
@@ -477,6 +482,7 @@ class BioSSMBlock(nn.Module):
         m_obs_t: Tensor,
         u_exo_t: Tensor,
         h_prev: Tensor,
+        force_fp32: bool = False,
     ) -> tuple[Tensor, Tensor, Tensor]:
         """Выполняет один рекуррентный шаг ``O(1)``, эквивалентный ``forward_sequence``.
 
@@ -486,6 +492,8 @@ class BioSSMBlock(nn.Module):
             m_obs_t: Маска качества наблюдения формы ``(B,)`` или ``(B, 1)``.
             u_exo_t: Экзогенный контекст формы ``(B, 12)``.
             h_prev: Предыдущее состояние формы ``(B, D, M, 2)``.
+            force_fp32: Если ``True``, выполняет проекции, ZOH-переход и readout на FP32-копиях
+                весов вне ``autocast``, сохраняя точность ``Phi_ref`` при ``eps = 1e-3`` на FP16-модели.
 
         Returns:
             Кортеж ``(y_t, h_curr, alpha_min_t)`` с формами ``(B, d_model)``,
@@ -501,6 +509,21 @@ class BioSSMBlock(nn.Module):
         expected_h = (lead_shape[0], self.inner_dim, self.n_modes, 2)
         if tuple(h_prev.shape) != expected_h:
             raise ValueError(f"Ожидалась форма h_prev {expected_h}, получено: {tuple(h_prev.shape)}")
+
+        if force_fp32:
+            with torch.amp.autocast(device_type=x_t.device.type, enabled=False):
+                u_act, gate, ch_s, mode_raw = self._project_inputs(x_t, force_fp32=True)
+                alpha, omega, b_eff, g_eff, c_re, c_im = self._build_ssm_params(
+                    u_act, ch_s, mode_raw, m_obs_clean, u_exo_t, force_fp32=True
+                )
+                dt_bc = dt_clean.float().unsqueeze(-1).unsqueeze(-1)
+                a, b, rhs = zoh_discretize_2x2(alpha, omega, dt_bc, b_eff, g_eff)
+                h_prev_f = h_prev.float()
+                h_re, h_im = _complex_mul_pair(a, b, h_prev_f[..., 0], h_prev_f[..., 1])
+                h_curr = torch.stack((h_re + rhs[..., 0], h_im + rhs[..., 1]), dim=-1)
+                alpha_min_t = alpha.amin(dim=(-2, -1))
+                y_t = self._readout(u_act, gate, c_re, c_im, h_curr, force_fp32=True)
+                return y_t, h_curr, alpha_min_t
 
         u_act, gate, ch_s, mode_raw = self._project_inputs(x_t)
         with torch.amp.autocast(device_type=x_t.device.type, enabled=False):

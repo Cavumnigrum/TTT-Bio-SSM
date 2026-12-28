@@ -6,11 +6,10 @@ from dataclasses import dataclass
 from typing import NamedTuple
 
 import torch
-import torch.nn.functional as F
 from torch import Tensor, nn
 
 from medaittt.config import ModelConfig
-from medaittt.model.bio_ssm import BioSSMBlock, zoh_discretize_2x2
+from medaittt.model.bio_ssm import BioSSMBlock
 from medaittt.model.ettt import ElasticGatedTTTBlock, LoRAFastState
 from medaittt.model.frontend import DualPathFrontEnd
 from medaittt.model.jepa_head import MultiHorizonJEPAHead
@@ -193,89 +192,6 @@ def _normalize_step_meta(step_batch: TokenBatch) -> tuple[Tensor, Tensor, Tensor
             f"Ожидалась шаговая форма x_num (8,), (B, 8) или (B, 1, 8), получено: {tuple(step_batch.x_num.shape)}"
         )
     return dt_t, _compute_m_obs(sqi_t, m_wave_t, m_num_t), u_exo_t
-
-
-def _bio_ssm_step_fp32(
-    block: BioSSMBlock,
-    x_t: Tensor,
-    dt_t: Tensor,
-    m_obs_t: Tensor,
-    u_exo_t: Tensor,
-    h_prev: Tensor,
-) -> tuple[Tensor, Tensor]:
-    """Выполняет шаг ``BioSSMBlock`` строго на FP32-копиях весов без мутации модели.
-
-    Используется внутри ``closed_loop_step_phi_ref``, когда веса модели переведены в FP16/BF16,
-    чтобы возмущение ``eps = 1e-3`` не терялось при усечении входов до ``float16``.
-    """
-    x_f = x_t.float()
-    x_norm = F.layer_norm(
-        x_f,
-        block.norm.normalized_shape,
-        None if block.norm.weight is None else block.norm.weight.float(),
-        None if block.norm.bias is None else block.norm.bias.float(),
-        block.norm.eps,
-    )
-    u_raw, gate_raw = F.linear(
-        x_norm,
-        block.in_proj.weight.float(),
-        None if block.in_proj.bias is None else block.in_proj.bias.float(),
-    ).chunk(2, dim=-1)
-    ch_f = F.linear(
-        x_norm,
-        block.ch_mod.weight.float(),
-        None if block.ch_mod.bias is None else block.ch_mod.bias.float(),
-    )
-    mode_f = F.linear(
-        x_norm,
-        block.mode_proj.weight.float(),
-        None if block.mode_proj.bias is None else block.mode_proj.bias.float(),
-    ).view(x_f.shape[0], block.n_modes, 6)
-
-    u_act = F.silu(u_raw)
-    gate = F.silu(gate_raw)
-    raw_alpha, raw_omega, raw_b_re, raw_b_im, raw_c_re, raw_c_im = mode_f.unbind(dim=-1)
-
-    alpha = (
-        F.softplus(raw_alpha.unsqueeze(-2) + 0.5 * torch.tanh(ch_f).unsqueeze(-1) + block.b_alpha.float())
-        + block.ALPHA_MIN
-    )
-    omega = block.alpha_init.float() * raw_omega.unsqueeze(-2) + block.b_omega.float()
-
-    m_obs_clean = _sanitize_mask(m_obs_t.float())
-    u_masked = u_act * m_obs_clean.unsqueeze(-1)
-    b_raw = torch.stack(
-        (u_masked.unsqueeze(-1) * raw_b_re.unsqueeze(-2), u_masked.unsqueeze(-1) * raw_b_im.unsqueeze(-2)),
-        dim=-1,
-    )
-    u_exo_clean = torch.nan_to_num(u_exo_t.float(), nan=0.0, posinf=0.0, neginf=0.0)
-    exo_ch = F.linear(u_exo_clean, block.exo_proj.weight.float(), None).view(
-        x_f.shape[0], block.inner_dim, 2
-    )
-    g_raw = exo_ch.unsqueeze(-2) * block.exo_mode_weight.float()
-
-    alpha_scale = alpha.unsqueeze(-1)
-    dt_bc = dt_t.float().unsqueeze(-1).unsqueeze(-1)
-    a, b, rhs = zoh_discretize_2x2(alpha, omega, dt_bc, alpha_scale * b_raw, alpha_scale * g_raw)
-
-    h_prev_f = h_prev.float()
-    h_re = a * h_prev_f[..., 0] - b * h_prev_f[..., 1]
-    h_im = b * h_prev_f[..., 0] + a * h_prev_f[..., 1]
-    h_curr = torch.stack((h_re + rhs[..., 0], h_im + rhs[..., 1]), dim=-1)
-
-    state_out = (raw_c_re.unsqueeze(-2) * h_curr[..., 0] + raw_c_im.unsqueeze(-2) * h_curr[..., 1]).sum(dim=-1)
-    y_ch = (state_out + block.skip_d.float() * u_act) * gate
-    y_t = F.linear(
-        y_ch,
-        block.out_proj.weight.float(),
-        None if block.out_proj.bias is None else block.out_proj.bias.float(),
-    )
-    return y_t, h_curr
-
-
-def _is_layer_fp32(block: BioSSMBlock) -> bool:
-    """Проверяет, что все параметры блока ``BioSSMBlock`` находятся в FP32."""
-    return all(param.dtype == torch.float32 for param in block.parameters())
 
 
 def _normalize_dt_1d(dt_next: Tensor, batch_size: int) -> Tensor:
@@ -509,21 +425,6 @@ class MedAITTTModel(nn.Module):
         )
         return StepOutput(x_enc=x_t, h_top=h_top, min_alphas=min_alphas), new_carry
 
-    def _transition_ssm_fp32(
-        self,
-        block: BioSSMBlock,
-        x_t: Tensor,
-        dt_t: Tensor,
-        m_obs_t: Tensor,
-        u_exo_t: Tensor,
-        h_prev: Tensor,
-    ) -> tuple[Tensor, Tensor]:
-        """Делает шаг ``Bio-SSM`` в FP32, выбирая прямой ``step`` или FP32-фоллбек для FP16-весов."""
-        if _is_layer_fp32(block):
-            y_t, h_new, _alpha_min = block.step(x_t, dt_t, m_obs_t, u_exo_t, h_prev)
-            return y_t, h_new
-        return _bio_ssm_step_fp32(block, x_t, dt_t, m_obs_t, u_exo_t, h_prev)
-
     def closed_loop_step_phi_ref(
         self,
         flat_h_prev: Tensor,
@@ -588,21 +489,21 @@ class MedAITTTModel(nn.Module):
             # Стадия 2: замкнутый шаг перехода всех 6 слоёв от входа z_hat_mean с m_obs = 1.0.
             m_obs_one = torch.ones((batch_size,), dtype=torch.float32, device=device)
             h_step = z_hat_mean.float()
-            y0, h0_next = self._transition_ssm_fp32(
-                self.ssm_layers[0], h_step, dt_f, m_obs_one, u_exo_f, states_prev[0]
+            y0, h0_next, _a0 = self.ssm_layers[0].step(
+                h_step, dt_f, m_obs_one, u_exo_f, states_prev[0], force_fp32=True
             )
             h_step = h_step + y0
-            y1, h1_next = self._transition_ssm_fp32(
-                self.ssm_layers[1], h_step, dt_f, m_obs_one, u_exo_f, states_prev[1]
+            y1, h1_next, _a1 = self.ssm_layers[1].step(
+                h_step, dt_f, m_obs_one, u_exo_f, states_prev[1], force_fp32=True
             )
             h_step = h_step + y1
             h_step = self.ettt_layers[0].forward_with_state(h_step, ref_2, force_fp32=True)
-            y3, h3_next = self._transition_ssm_fp32(
-                self.ssm_layers[2], h_step, dt_f, m_obs_one, u_exo_f, states_prev[2]
+            y3, h3_next, _a3 = self.ssm_layers[2].step(
+                h_step, dt_f, m_obs_one, u_exo_f, states_prev[2], force_fp32=True
             )
             h_step = h_step + y3
-            _y4, h4_next = self._transition_ssm_fp32(
-                self.ssm_layers[3], h_step, dt_f, m_obs_one, u_exo_f, states_prev[3]
+            _y4, h4_next, _a4 = self.ssm_layers[3].step(
+                h_step, dt_f, m_obs_one, u_exo_f, states_prev[3], force_fp32=True
             )
 
             return torch.cat(
