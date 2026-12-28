@@ -479,7 +479,11 @@ def run_stage2_bilevel_step(
         ):
             if bool(cal_pair_mask.any()):
                 key_cal, target_cal = block.compute_key_and_target(*pair)
-                f_diag = None if fisher_diags is None else fisher_diags[idx]
+                f_diag = (
+                    None
+                    if fisher_diags is None
+                    else _lora_state_to_device(fisher_diags[idx], target_device)
+                )
                 adapted = differentiable_inner_adapt(
                     q_batch=key_cal[cal_pair_mask],
                     target_batch=target_cal[cal_pair_mask],
@@ -521,29 +525,26 @@ def run_stage2_bilevel_step(
 
 
 def _compute_cov_svd_pair(
-    cov_left: Tensor,
-    cov_right: Tensor,
     grad_mean: Tensor,
     rank: int,
     basis_scale: float,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    """Извлекает ведущие ортонормальные направления из симметричных ковариаций градиента."""
-    # Явная симметризация устраняет микроасимметрию FP64-накопления перед eigh.
-    cov_l_sym = 0.5 * (cov_left + cov_left.t())
-    cov_r_sym = 0.5 * (cov_right + cov_right.t())
-    evals_l, evecs_l = torch.linalg.eigh(cov_l_sym)
-    evals_r, evecs_r = torch.linalg.eigh(cov_r_sym)
+    """Извлекает согласованные сингулярные пары ``(u_k, v_k)`` через единое SVD.
 
-    order_l = torch.argsort(evals_l, descending=True)[:rank]
-    order_r = torch.argsort(evals_r, descending=True)[:rank]
-    u_ortho = evecs_l[:, order_l]
-    v_ortho = evecs_r[:, order_r]
-    sv = torch.sqrt(evals_l[order_l].clamp_min(0.0)).to(dtype=torch.float32)
-
-    # Согласование знаков каждой пары сингулярных векторов со средним градиентом.
-    proj = torch.einsum("ir,ij,jr->r", u_ortho, grad_mean, v_ortho)
-    signs = torch.where(proj < 0.0, -torch.ones_like(proj), torch.ones_like(proj))
-    v_ortho = v_ortho * signs.unsqueeze(0)
+    В отличие от раздельных разложений ``eigh(E[g g^T])`` и ``eigh(E[g^T g])``,
+    один вызов ``torch.linalg.svd`` гарантирует парность левых и правых векторов
+    и общие сингулярные значения даже при вырожденном спектре.
+    """
+    h_dim, d_dim = int(grad_mean.shape[0]), int(grad_mean.shape[1])
+    if rank > min(h_dim, d_dim):
+        raise ValueError(
+            f"Ранг SVD ({rank}) превышает min(h, d) = {min(h_dim, d_dim)} "
+            f"для матрицы градиента формы ({h_dim}, {d_dim})."
+        )
+    u_full, sv_full, vh_full = torch.linalg.svd(grad_mean, full_matrices=False)
+    u_ortho = u_full[:, :rank]
+    v_ortho = vh_full[:rank, :].t()
+    sv = sv_full[:rank].to(dtype=torch.float32)
     return (
         (u_ortho * basis_scale).to(dtype=torch.float32),
         (v_ortho * basis_scale).to(dtype=torch.float32),
@@ -561,16 +562,12 @@ def _accumulate_gradient_svd_bases(
     target_device: torch.device,
 ) -> tuple[tuple[LayerSVDBasis, LayerSVDBasis], TokenBatch]:
     """Оценивает Gradient-SVD базисы в FP32/FP64 и собирает буфер якорных сегментов."""
-    cov_stats: list[dict[str, Tensor]] = []
+    grad_stats: list[dict[str, Tensor]] = []
     for block in model.ettt_layers:
         h, d = block.ttt_mlp_hidden, block.d_model
-        cov_stats.append(
+        grad_stats.append(
             {
-                "cl1": torch.zeros((h, h), dtype=torch.float64, device=target_device),
-                "cr1": torch.zeros((d, d), dtype=torch.float64, device=target_device),
                 "gm1": torch.zeros((h, d), dtype=torch.float64, device=target_device),
-                "cl2": torch.zeros((d, d), dtype=torch.float64, device=target_device),
-                "cr2": torch.zeros((h, h), dtype=torch.float64, device=target_device),
                 "gm2": torch.zeros((d, h), dtype=torch.float64, device=target_device),
             }
         )
@@ -586,14 +583,15 @@ def _accumulate_gradient_svd_bases(
             batch_size=1,
             mask_channel_prob=0.0,
         )
-        if len(anchor_list) < max_anchor_segments:
-            anchor_list.append(
-                TokenBatch(**{name: getattr(seg_cpu, name)[0] for name in _TOKEN_BATCH_FIELDS})
-            )
         seg_dev = _batch_to_device(seg_cpu, target_device)
         pair_mask = seg_dev.valid_mask[:, :-1] & seg_dev.valid_mask[:, 1:]
         if not bool(pair_mask.any()):
             continue
+
+        if len(anchor_list) < max_anchor_segments:
+            anchor_list.append(
+                TokenBatch(**{name: getattr(seg_cpu, name)[0] for name in _TOKEN_BATCH_FIELDS})
+            )
 
         with torch.no_grad():
             out = model.forward_sequence(seg_dev, fast_states=init_states, modality_dropout_p=0.0)
@@ -619,26 +617,21 @@ def _accumulate_gradient_svd_bases(
                 loss = 0.5 * (f_out - target_act).square().sum() / float(key_act.shape[0])
                 g_w1, g_w2 = torch.autograd.grad(loss, (w1_req, w2_req))
 
-            g1 = g_w1.detach().to(dtype=torch.float64)
-            g2 = g_w2.detach().to(dtype=torch.float64)
-            stats = cov_stats[idx]
-            stats["cl1"].add_(g1 @ g1.t())
-            stats["cr1"].add_(g1.t() @ g1)
-            stats["gm1"].add_(g1)
-            stats["cl2"].add_(g2 @ g2.t())
-            stats["cr2"].add_(g2.t() @ g2)
-            stats["gm2"].add_(g2)
+            stats = grad_stats[idx]
+            stats["gm1"].add_(g_w1.detach().to(dtype=torch.float64))
+            stats["gm2"].add_(g_w2.detach().to(dtype=torch.float64))
 
-    denom = float(max(valid_seg_count, 1))
+    if valid_seg_count == 0:
+        raise ValueError(
+            "Калибровка Этапа 3 (SVD) невозможна: ни один из сегментов не содержит непустой pair_mask."
+        )
+
+    denom = float(valid_seg_count)
     bases: list[LayerSVDBasis] = []
-    for block, stats in zip(model.ettt_layers, cov_stats):
+    for block, stats in zip(model.ettt_layers, grad_stats):
         rank = block.lora_max_rank
-        u1_i, v1_i, s1 = _compute_cov_svd_pair(
-            stats["cl1"] / denom, stats["cr1"] / denom, stats["gm1"] / denom, rank, basis_scale
-        )
-        u2_i, v2_i, s2 = _compute_cov_svd_pair(
-            stats["cl2"] / denom, stats["cr2"] / denom, stats["gm2"] / denom, rank, basis_scale
-        )
+        u1_i, v1_i, s1 = _compute_cov_svd_pair(stats["gm1"] / denom, rank, basis_scale)
+        u2_i, v2_i, s2 = _compute_cov_svd_pair(stats["gm2"] / denom, rank, basis_scale)
         block.install_gradient_svd_basis(u1_i, v1_i, u2_i, v2_i)
         bases.append(
             LayerSVDBasis(
@@ -706,7 +699,12 @@ def _compute_fisher_diags(
                 for name in ("U1", "V1", "U2", "V2"):
                     accum[idx][name].add_(getattr(grads, name).to(dtype=torch.float64).square())
 
-    denom = float(max(valid_seg_count, 1))
+    if valid_seg_count == 0:
+        raise ValueError(
+            "Калибровка Этапа 3 (Fisher) невозможна: ни один из сегментов не содержит непустой pair_mask."
+        )
+
+    denom = float(valid_seg_count)
     fisher_list: list[LoRAFastState] = []
     for idx, acc in enumerate(accum):
         vals = {
@@ -831,7 +829,8 @@ def _probe_engram_segment(
         seg_dev, fast_states=(adapted[0], adapted[1]), modality_dropout_p=0.0
     )
     nll_adapt = _token_nll_sum_nats(model, seg_dev, out_adapt, n_fit, n_valid)
-    gain_nats = float(torch.clamp_min(nll_base - nll_adapt, 0.0).sum().item())
+    # Суммирование до обрезки в нуль исключает смещение вверх из-за шумовых колебаний по токенам.
+    gain_nats = float(torch.clamp_min((nll_base - nll_adapt).sum(), 0.0).item())
     delta_bits = (float(n_valid) / (float(n_hold) * _LOG_2)) * gain_nats
     param_count = 2 * 2 * (model.cfg.ttt_mlp_hidden + model.cfg.d_model) * rank
     return delta_bits / float(param_count)
@@ -1143,6 +1142,17 @@ def _compute_session_fingerprint(model_fingerprint: str, cfg: TrainSessionConfig
         "cal_len": cfg.cal_len,
         "eval_len": cfg.eval_len,
         "gap_steps": cfg.gap_steps,
+        "lr": float(cfg.lr),
+        "weight_decay": float(cfg.weight_decay),
+        "k_inner": cfg.k_inner,
+        "lambda_vic": float(cfg.lambda_vic),
+        "lambda_aux": float(cfg.lambda_aux),
+        "mask_channel_prob": float(cfg.mask_channel_prob),
+        "modality_dropout_p": float(cfg.modality_dropout_p),
+        "beta_fisher": float(cfg.beta_fisher),
+        "gamma_ewc": float(cfg.gamma_ewc),
+        "max_frob_radius": None if cfg.max_frob_radius is None else float(cfg.max_frob_radius),
+        "init_eta_cal": float(cfg.init_eta_cal),
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
@@ -1176,7 +1186,14 @@ class TimeBudgetSessionRunner:
         self.config = config
         self.work_dir = Path(work_dir)
         self.device = _resolve_device(model, device)
-        self.fisher_diags = fisher_diags
+        self.fisher_diags: tuple[LoRAFastState, LoRAFastState] | None = (
+            None
+            if fisher_diags is None
+            else (
+                _lora_state_to_device(fisher_diags[0], self.device),
+                _lora_state_to_device(fisher_diags[1], self.device),
+            )
+        )
 
         self.model_config_fingerprint = model.cfg.fingerprint()
         self.config_fingerprint = _compute_session_fingerprint(self.model_config_fingerprint, config)
@@ -1248,6 +1265,7 @@ class TimeBudgetSessionRunner:
         self.global_step = int(ckpt["global_step"])
         self.last_loss = None if ckpt.get("last_loss") is None else float(ckpt["last_loss"])
         _restore_rng_states(ckpt["rng_states"])
+        self._truncate_metrics_before(self.global_step)
 
     def save_checkpoint(self, status: str, elapsed_sec: float) -> dict[str, Any]:
         """Атомарно сохраняет чекпоинт и ``session.json`` в UTF-8 без BOM."""
@@ -1284,6 +1302,39 @@ class TimeBudgetSessionRunner:
         }
         _atomic_write_json(summary, self.session_path)
         return summary
+
+    def _truncate_metrics_before(self, start_step: int) -> None:
+        """Атомарно усекает ``metrics.jsonl`` до записей с ``global_step < start_step``.
+
+        Исключает дубли строк и оборванный хвост JSON после аварийной остановки
+        между записью метрики и сохранением следующего чекпоинта.
+        """
+        if not self.metrics_path.exists():
+            return
+        raw_lines = self.metrics_path.read_text(encoding="utf-8").splitlines()
+        kept_lines: list[str] = []
+        for line in raw_lines:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                record = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(record, dict):
+                continue
+            step_val = record.get("global_step")
+            if isinstance(step_val, int) and not isinstance(step_val, bool) and step_val < start_step:
+                kept_lines.append(stripped)
+        if kept_lines == raw_lines:
+            return
+        tmp_path = self.metrics_path.with_name(f"{self.metrics_path.name}.tmp")
+        content = ("\n".join(kept_lines) + "\n") if kept_lines else ""
+        with tmp_path.open("w", encoding="utf-8", newline="\n") as file_obj:
+            file_obj.write(content)
+            file_obj.flush()
+            os.fsync(file_obj.fileno())
+        os.replace(tmp_path, self.metrics_path)
 
     def _append_metrics(self, record: dict[str, Any]) -> None:
         """Дописывает строку JSON-метрик в ``metrics.jsonl`` в UTF-8 без BOM."""

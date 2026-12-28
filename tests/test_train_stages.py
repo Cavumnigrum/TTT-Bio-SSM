@@ -157,6 +157,33 @@ def test_losses_gaussian_jepa_nll_and_masking() -> None:
     zero_loss = gaussian_jepa_nll(mean.detach(), logvar.detach(), target, torch.zeros_like(mask))
     assert torch.isfinite(zero_loss) and float(zero_loss.item()) == 0.0
 
+    # Вещественная маска с весами (включая 0, отрицательные значения и NaN на неактивных слотах).
+    mean_w = torch.zeros((2, 3, 4), dtype=torch.float32, requires_grad=True)
+    logvar_w = torch.zeros((2, 3, 4), dtype=torch.float32, requires_grad=True)
+    target_w = torch.tensor(
+        [
+            [[0.0, 0.0, 0.0, 0.0], [2.0, 2.0, 2.0, 2.0], [float("nan")] * 4],
+            [[float("nan")] * 4, [float("nan")] * 4, [float("nan")] * 4],
+        ],
+        dtype=torch.float32,
+    )
+    float_mask = torch.tensor([[1.0, 3.0, 0.0], [-2.0, float("nan"), 0.0]], dtype=torch.float32)
+    loss_w = gaussian_jepa_nll(mean_w, logvar_w, target_w, float_mask)
+    token_0 = 0.5 * math.log(2.0 * math.pi)
+    token_1 = 0.5 * (math.log(2.0 * math.pi) + 4.0)
+    expected_w = (1.0 * token_0 + 3.0 * token_1) / 4.0
+    assert torch.isfinite(loss_w)
+    assert abs(float(loss_w.item()) - expected_w) < 1e-6
+    loss_w.backward()
+    assert mean_w.grad is not None and logvar_w.grad is not None
+    assert torch.isfinite(mean_w.grad).all() and torch.isfinite(logvar_w.grad).all()
+    assert float(mean_w.grad[0, 2].abs().max().item()) == 0.0
+    assert float(mean_w.grad[1].abs().max().item()) == 0.0
+    zero_float = gaussian_jepa_nll(
+        mean_w.detach(), logvar_w.detach(), target_w, torch.tensor([[0.0, -1.0, float("nan")]] * 2)
+    )
+    assert torch.isfinite(zero_float) and float(zero_float.item()) == 0.0
+
 
 def test_losses_vicreg_anti_collapse_and_signature() -> None:
     """Проверяет контракт Ruling #3, штраф за коллапс и маскирование VICReg."""
@@ -558,3 +585,341 @@ def test_time_budget_stop_saves_atomic_checkpoint(tmp_path: Path, monkeypatch: p
         assert not (work_dir / "session.json.tmp").exists()
         session = json.loads(_assert_utf8_no_bom(work_dir / "session.json"))
         assert session["status"] == "time_budget_reached"
+
+
+def test_stage2_fisher_diags_device_transfer_and_effect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Проверяет перенос fisher_diags на target_device и влияние beta_fisher/gamma_ewc в Stage 2."""
+    import medaittt.train.stages as stages_mod
+
+    shard_dir = _build_synthetic_shard(tmp_path / "shard", n_subjects=6, n_tokens=64)
+    real_to_device = stages_mod._lora_state_to_device
+    calls: list[torch.device] = []
+
+    def _tracking_to_device(state: LoRAFastState, device: torch.device) -> LoRAFastState:
+        calls.append(device)
+        return real_to_device(state, device)
+
+    monkeypatch.setattr(stages_mod, "_lora_state_to_device", _tracking_to_device)
+
+    with TokenShardReader(shard_dir) as reader:
+        sampler = DeterministicShardSampler([reader], split="pretrain_train", seq_len=32)
+        cal_batch, eval_batch = sampler.sample_stage2_bilevel_batch(
+            run_seed=21, global_step=0, batch_size=2, cal_len=16, eval_len=16, gap_steps=12
+        )
+
+        torch.manual_seed(31)
+        model_ref = MedAITTTModel(ModelConfig.tiny())
+        init_states = model_ref.init_fast_states()
+        fisher_diags = tuple(
+            LoRAFastState(
+                U1=torch.full_like(s.U1, 2.0),
+                V1=torch.full_like(s.V1, 2.0),
+                U2=torch.full_like(s.U2, 2.0),
+                V2=torch.full_like(s.V2, 2.0),
+                U1_init=torch.zeros_like(s.U1_init),
+                V1_init=torch.zeros_like(s.V1_init),
+                U2_init=torch.zeros_like(s.U2_init),
+                V2_init=torch.zeros_like(s.V2_init),
+                active_rank=s.active_rank,
+            )
+            for s in init_states
+        )
+        fisher_pair = (fisher_diags[0], fisher_diags[1])
+
+        log_eta_plain = torch.nn.Parameter(torch.full((2,), -2.0, dtype=torch.float32))
+        opt_plain = build_stage2_optimizer(model_ref, log_eta_plain, lr=1e-3)
+        metrics_plain = run_stage2_bilevel_step(
+            model=model_ref,
+            cal_batch=cal_batch,
+            eval_batch=eval_batch,
+            optimizer=opt_plain,
+            log_eta_cal=log_eta_plain,
+            k_inner=3,
+            beta_fisher=0.0,
+            gamma_ewc=0.0,
+        )
+
+        torch.manual_seed(31)
+        model_ewc = MedAITTTModel(ModelConfig.tiny())
+        log_eta_ewc = torch.nn.Parameter(torch.full((2,), -2.0, dtype=torch.float32))
+        opt_ewc = build_stage2_optimizer(model_ewc, log_eta_ewc, lr=1e-3)
+        cpu_device = torch.device("cpu")
+        metrics_ewc = run_stage2_bilevel_step(
+            model=model_ewc,
+            cal_batch=cal_batch,
+            eval_batch=eval_batch,
+            optimizer=opt_ewc,
+            log_eta_cal=log_eta_ewc,
+            k_inner=3,
+            fisher_diags=fisher_pair,
+            beta_fisher=0.5,
+            gamma_ewc=0.1,
+            device=cpu_device,
+        )
+        assert calls == [cpu_device, cpu_device]
+        assert math.isfinite(metrics_ewc.eval_nll)
+        assert log_eta_ewc.grad is not None and torch.isfinite(log_eta_ewc.grad).all()
+        assert float(log_eta_ewc.grad.abs().sum().item()) > 0.0
+        assert abs(metrics_ewc.eval_nll - metrics_plain.eval_nll) > 1e-6
+
+        calls.clear()
+        cfg = TrainSessionConfig(
+            stage=2,
+            run_seed=21,
+            total_steps=2,
+            batch_size=2,
+            seq_len=32,
+            cal_len=16,
+            eval_len=16,
+            gap_steps=12,
+            k_inner=2,
+            beta_fisher=0.5,
+            gamma_ewc=0.1,
+        )
+        runner = TimeBudgetSessionRunner(
+            model_ewc, sampler, cfg, tmp_path / "runner_ewc", device=cpu_device, fisher_diags=fisher_pair
+        )
+        assert calls == [cpu_device, cpu_device]
+        assert runner.fisher_diags is not None
+        assert runner.fisher_diags[0] is not fisher_pair[0]
+
+
+def test_stage3_load_artifacts_expected_fingerprint_mismatch(tmp_path: Path) -> None:
+    """Проверяет сверку expected_fingerprint при загрузке Stage3Artifacts."""
+    shard_dir = _build_synthetic_shard(tmp_path / "shard", n_subjects=4, n_tokens=48)
+    with TokenShardReader(shard_dir) as reader:
+        val_sampler = DeterministicShardSampler([reader], split="pretrain_val", seq_len=24)
+        model = MedAITTTModel(ModelConfig.tiny())
+        artifacts = run_stage3_calibration(model, val_sampler, n_segments=2, seed=7)
+        path = tmp_path / "stage3_artifacts.pt"
+        save_stage3_artifacts(artifacts, path)
+
+        loaded = load_stage3_artifacts(path, expected_fingerprint=artifacts.config_fingerprint)
+        assert loaded.config_fingerprint == artifacts.config_fingerprint
+        with pytest.raises(CheckpointFingerprintMismatchError):
+            load_stage3_artifacts(path, expected_fingerprint="deadbeef" * 8)
+
+
+def test_stage1_nan_in_padding_isolated(tmp_path: Path) -> None:
+    """Проверяет полную изоляцию настоящих NaN в паддинге при valid_mask=False."""
+    from medaittt.train.stages import _compute_aux_ttt_loss
+
+    shard_dir = _build_synthetic_shard(tmp_path / "shard", n_subjects=4, n_tokens=48)
+    with TokenShardReader(shard_dir) as reader:
+        sampler = DeterministicShardSampler([reader], split="pretrain_train", seq_len=24)
+        batch = sampler.sample_stage1_batch(run_seed=9, global_step=0, batch_size=2, mask_channel_prob=0.0)
+        batch_nan = _clone_batch_with_tail_corruption(batch, valid_len=12)
+        batch_nan.x_num[:, 12:] = float("nan")
+        batch_nan.u_exo[:, 12:] = float("nan")
+        batch_nan.x_wave[:, 12:] = float("nan")
+
+        batch_clean = _clone_batch_with_tail_corruption(batch, valid_len=12)
+        batch_clean.x_num[:, 12:] = 0.0
+        batch_clean.u_exo[:, 12:] = 0.0
+        batch_clean.x_wave[:, 12:] = 0.0
+
+        torch.manual_seed(41)
+        model = MedAITTTModel(ModelConfig.tiny())
+        model.eval()
+        with torch.no_grad():
+            fs = model.init_fast_states()
+            out_nan = model.forward_sequence(batch_nan, fast_states=fs)
+            out_clean = model.forward_sequence(batch_clean, fast_states=fs)
+            aux_nan = _compute_aux_ttt_loss(model, batch_nan, out_nan, fs)
+            aux_clean = _compute_aux_ttt_loss(model, batch_clean, out_clean, fs)
+        assert torch.isfinite(out_nan.h_top[:, :12]).all()
+        assert torch.allclose(out_nan.h_top[:, :12], out_clean.h_top[:, :12], atol=1e-5)
+        assert torch.isfinite(aux_nan)
+        assert torch.allclose(aux_nan, aux_clean, atol=1e-5)
+
+        opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        metrics = run_stage1_step(model, batch_nan, opt, modality_dropout_p=0.0)
+        assert math.isfinite(metrics.total_loss)
+        for name, param in model.named_parameters():
+            if param.grad is not None:
+                assert torch.isfinite(param.grad).all(), f"NaN/Inf градиент в {name}"
+
+
+def test_cov_svd_pair_counterexample_paired_vectors() -> None:
+    """Проверяет парность (u_k, v_k) на контрпримере ревьюера с вырожденным правым спектром."""
+    from medaittt.train.stages import _compute_cov_svd_pair
+
+    g1 = torch.tensor([[1.0, 1.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=torch.float64)
+    g2 = torch.tensor([[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]], dtype=torch.float64)
+    g3 = torch.tensor([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=torch.float64)
+    grad_mean = (g1 + g2 + g3) / 3.0
+
+    u, v, sv = _compute_cov_svd_pair(grad_mean, rank=3, basis_scale=1.0)
+    assert torch.allclose(u.t() @ u, torch.eye(3), atol=1e-6)
+    assert torch.allclose(v.t() @ v, torch.eye(3), atol=1e-6)
+    assert bool((sv[:-1] >= sv[1:] - 1e-6).all())
+
+    gm32 = grad_mean.float()
+    assert torch.allclose(gm32 @ v, u * sv.unsqueeze(0), atol=1e-6)
+    assert torch.allclose(gm32.t() @ u, v * sv.unsqueeze(0), atol=1e-6)
+    diag_proj = torch.diag(u.t() @ gm32 @ v)
+    assert torch.allclose(diag_proj, sv, atol=1e-6)
+    assert float(diag_proj[0].item()) > 0.4
+
+
+def test_probe_engram_segment_unbiased_sum_before_clamp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Проверяет суммирование (nll_base - nll_adapt) ДО clamp_min в _probe_engram_segment."""
+    import medaittt.train.stages as stages_mod
+
+    shard_dir = _build_synthetic_shard(tmp_path / "shard", n_subjects=2, n_tokens=32)
+    with TokenShardReader(shard_dir) as reader:
+        sampler = DeterministicShardSampler([reader], split="pretrain_val", seq_len=16)
+        seg = sampler.sample_stage1_batch(run_seed=0, global_step=0, batch_size=1, mask_channel_prob=0.0)
+        model = MedAITTTModel(ModelConfig.tiny())
+        model.eval()
+        fisher_pair = tuple(
+            LoRAFastState(
+                U1=torch.ones_like(s.U1),
+                V1=torch.ones_like(s.V1),
+                U2=torch.ones_like(s.U2),
+                V2=torch.ones_like(s.V2),
+                U1_init=torch.zeros_like(s.U1_init),
+                V1_init=torch.zeros_like(s.V1_init),
+                U2_init=torch.zeros_like(s.U2_init),
+                V2_init=torch.zeros_like(s.V2_init),
+                active_rank=s.active_rank,
+            )
+            for s in model.init_fast_states()
+        )
+        # Разность по токенам: [+1.0, -2.0] -> сумма -1.0 -> после clamp_min ровно 0.0 (без смещения вверх).
+        nll_seq = iter([torch.tensor([3.0, 2.0]), torch.tensor([2.0, 4.0])])
+        monkeypatch.setattr(stages_mod, "_token_nll_sum_nats", lambda *_args, **_kwargs: next(nll_seq))
+
+        bits_per_param = stages_mod._probe_engram_segment(
+            model=model,
+            seg_dev=seg,
+            fisher_dev=(fisher_pair[0], fisher_pair[1]),
+            rank=2,
+            probe_steps=1,
+            probe_lr=0.05,
+        )
+        assert bits_per_param == 0.0
+
+
+def test_stage3_empty_segments_raises_and_filters_anchors(tmp_path: Path) -> None:
+    """Проверяет ValueError при valid_seg_count == 0 и фильтрацию невалидных якорей."""
+    from medaittt.train.stages import _compute_fisher_diags
+
+    shard_dir = _build_synthetic_shard(tmp_path / "shard", n_subjects=4, n_tokens=48)
+    with TokenShardReader(shard_dir) as reader:
+        base_sampler = DeterministicShardSampler([reader], split="pretrain_val", seq_len=24)
+
+        class _AllEmptySampler:
+            def sample_stage1_batch(
+                self, run_seed: int, global_step: int, batch_size: int, mask_channel_prob: float = 0.0
+            ) -> TokenBatch:
+                batch = base_sampler.sample_stage1_batch(run_seed, global_step, batch_size, mask_channel_prob)
+                batch.valid_mask.zero_()
+                return batch
+
+        class _MixedSampler:
+            def sample_stage1_batch(
+                self, run_seed: int, global_step: int, batch_size: int, mask_channel_prob: float = 0.0
+            ) -> TokenBatch:
+                batch = base_sampler.sample_stage1_batch(run_seed, global_step, batch_size, mask_channel_prob)
+                if global_step == 0:
+                    batch.valid_mask.zero_()
+                return batch
+
+        model = MedAITTTModel(ModelConfig.tiny())
+        with pytest.raises(ValueError):
+            run_stage3_calibration(model, _AllEmptySampler(), n_segments=3, seed=0)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            _compute_fisher_diags(
+                model, _AllEmptySampler(), n_segments=3, seed=0, target_device=torch.device("cpu")  # type: ignore[arg-type]
+            )
+
+        artifacts = run_stage3_calibration(model, _MixedSampler(), n_segments=4, seed=0)  # type: ignore[arg-type]
+        assert artifacts.anchor_segments.valid_mask.shape[0] == 3
+        pair_masks = (
+            artifacts.anchor_segments.valid_mask[:, :-1] & artifacts.anchor_segments.valid_mask[:, 1:]
+        )
+        assert bool(pair_masks.any(dim=1).all())
+
+
+def test_resume_hyperparam_fingerprint_mismatch_raises(tmp_path: Path) -> None:
+    """Проверяет CheckpointFingerprintMismatchError при изменении k_inner, lambda_vic и других параметров."""
+    shard_dir = _build_synthetic_shard(tmp_path / "shard", n_subjects=6, n_tokens=64)
+    work_dir = tmp_path / "run_hparam"
+    base_cfg = TrainSessionConfig(
+        stage=2,
+        run_seed=15,
+        total_steps=4,
+        batch_size=2,
+        seq_len=32,
+        cal_len=16,
+        eval_len=16,
+        gap_steps=12,
+        k_inner=3,
+        lambda_vic=1.0,
+        lr=1e-3,
+        checkpoint_every=2,
+    )
+    with TokenShardReader(shard_dir) as reader:
+        sampler = DeterministicShardSampler([reader], split="pretrain_train", seq_len=32)
+        runner_ok = TimeBudgetSessionRunner(MedAITTTModel(ModelConfig.tiny()), sampler, base_cfg, work_dir)
+        runner_ok.run(max_steps=2)
+
+        for field_name, bad_val in (
+            ("k_inner", 2),
+            ("lambda_vic", 2.0),
+            ("lambda_aux", 0.25),
+            ("lr", 5e-4),
+            ("weight_decay", 0.05),
+            ("mask_channel_prob", 0.1),
+            ("modality_dropout_p", 0.2),
+            ("beta_fisher", 0.5),
+            ("gamma_ewc", 0.1),
+            ("max_frob_radius", 2.0),
+            ("init_eta_cal", 0.1),
+        ):
+            cfg_bad = TrainSessionConfig(**{**base_cfg.__dict__, field_name: bad_val})
+            runner_bad = TimeBudgetSessionRunner(MedAITTTModel(ModelConfig.tiny()), sampler, cfg_bad, work_dir)
+            with pytest.raises(CheckpointFingerprintMismatchError, match="Отказ резюма"):
+                runner_bad.run()
+
+
+def test_resume_truncates_metrics_jsonl_without_duplicates(tmp_path: Path) -> None:
+    """Проверяет атомарное усечение metrics.jsonl и отсутствие дублей при резюме со старого чекпоинта."""
+    shard_dir = _build_synthetic_shard(tmp_path / "shard", n_subjects=6, n_tokens=48)
+    work_dir = tmp_path / "run_crash_resume"
+    cfg = TrainSessionConfig(
+        stage=1,
+        run_seed=44,
+        total_steps=6,
+        batch_size=2,
+        seq_len=24,
+        lr=3e-4,
+        checkpoint_every=2,
+    )
+    with TokenShardReader(shard_dir) as reader:
+        sampler = DeterministicShardSampler([reader], split="pretrain_train", seq_len=24)
+        runner_p1 = TimeBudgetSessionRunner(MedAITTTModel(ModelConfig.tiny()), sampler, cfg, work_dir)
+        assert runner_p1.run(max_steps=2)["global_step"] == 2
+
+        # Имитация сбоя после дозаписи шагов 2–3 и оборванной строки до следующего чекпоинта.
+        metrics_path = work_dir / "metrics.jsonl"
+        with metrics_path.open("a", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps({"stage": 1, "global_step": 2, "loss": 99.0}) + "\n")
+            fh.write(json.dumps({"stage": 1, "global_step": 3, "loss": 98.0}) + "\n")
+            fh.write('{"stage": 1, "global_st')
+
+        runner_p2 = TimeBudgetSessionRunner(MedAITTTModel(ModelConfig.tiny()), sampler, cfg, work_dir)
+        summary = runner_p2.run()
+        assert summary["global_step"] == 6
+        assert not (work_dir / "metrics.jsonl.tmp").exists()
+
+        metrics_text = _assert_utf8_no_bom(metrics_path)
+        rows = [json.loads(line) for line in metrics_text.splitlines()]
+        assert [row["global_step"] for row in rows] == [0, 1, 2, 3, 4, 5]
+        assert rows[2]["loss"] != 99.0
+        assert rows[3]["loss"] != 98.0
