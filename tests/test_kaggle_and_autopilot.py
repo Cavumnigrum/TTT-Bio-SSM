@@ -607,6 +607,9 @@ def test_cli_lazy_imports_and_workflow_injection_safety() -> None:
     assert "listForRepo" in wf_text
     assert "actions/checkout@v4" in wf_text
     assert "x-access-token:${{ secrets.GITHUB_TOKEN }}" not in wf_text
+    # Проверяем, что state_checkout не сохраняет extraheader и не дублирует AUTHORIZATION при push.
+    state_block = wf_text.split("Checkout existing autopilot-state branch", 1)[1].split("- name:", 1)[0]
+    assert "persist-credentials: false" in state_block
 
     # Проверяем, что ни один run:-блок не интерполирует github.event.inputs напрямую.
     in_run_block = False

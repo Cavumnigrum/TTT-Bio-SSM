@@ -69,7 +69,7 @@ jobs:
           ref: autopilot-state
           path: state
           fetch-depth: 1
-          persist-credentials: true
+          persist-credentials: false
 
       - name: Initialize autopilot-state only when branch does not exist
         if: steps.state_checkout.outcome == 'failure'
