@@ -16,10 +16,55 @@ from medaittt.shards.schema import ClinicalEventRecord, NUM_CHANNELS, TokenBatch
 NEWS2_CHANNEL_MAPS: dict[str, dict[str, int]] = {
     "cinc2019": {"hr": 0, "spo2": 1, "temp": 2, "sbp": 3, "resp": 6},
     "vitaldb": {"hr": 0, "spo2": 1, "resp": 2, "temp": 3},
-    "stanford": {"hr": 0, "spo2": 2, "temp": 3, "resp": 4},
-    "tolife": {"spo2": 4, "hr": 5, "resp": 6, "temp": 7},
+    "stanford_covid": {"hr": 0, "spo2": 2, "temp": 3, "resp": 4},
+    "tolife_copd": {"spo2": 4, "hr": 5, "resp": 6, "temp": 7},
     "auricle": {"hr": 3, "spo2": 4, "resp": 5, "temp": 6},
+    "perheart": {"hr": 5, "temp": 6},
+    "my_seizure_gauge": {"hr": 0, "temp": 3},
+    "big_ideas_glycemic": {"hr": 0, "temp": 2},
+    "mimic_waveform": {"resp": 4, "hr": 5, "spo2": 6, "temp": 7},
 }
+
+RHR_CHANNEL_INDEX: dict[str, int] = {
+    "cinc2019": 0,
+    "vitaldb": 0,
+    "stanford_covid": 1,
+    "tolife_copd": 5,
+    "auricle": 3,
+    "perheart": 5,
+    "my_seizure_gauge": 0,
+    "big_ideas_glycemic": 0,
+    "mimic_waveform": 5,
+    "synthetic_bifurcation": 0,
+}
+
+HR_CHANNEL_INDEX: dict[str, int] = {
+    "cinc2019": 0,
+    "vitaldb": 0,
+    "stanford_covid": 0,
+    "tolife_copd": 5,
+    "auricle": 3,
+    "perheart": 5,
+    "my_seizure_gauge": 0,
+    "big_ideas_glycemic": 0,
+    "mimic_waveform": 5,
+    "synthetic_bifurcation": 0,
+}
+
+
+def resolve_channel_index(
+    channel_table: Mapping[str, int],
+    dataset_id: str,
+    *,
+    role: str,
+) -> int:
+    """Возвращает индекс канала ``RHR``/``HR`` по ``dataset_id`` без тихого отката."""
+    if dataset_id in channel_table:
+        return channel_table[dataset_id]
+    # Префикс synthetic* покрывает пользовательские имена синтетических адаптеров в тестах.
+    if dataset_id.startswith("synthetic"):
+        return 0
+    raise ValueError(f"Неизвестный индекс канала {role} для dataset_id={dataset_id!r}")
 
 _MAD_SCALE: float = 1.4826
 _MAD_FLOOR: float = 1e-6
@@ -141,7 +186,12 @@ class News2Baseline:
         dataset_id: str = "cinc2019",
     ) -> None:
         """Создаёт калькулятор NEWS2 с явным или табличным маппингом каналов ``x_num``."""
-        source = NEWS2_CHANNEL_MAPS.get(dataset_id, NEWS2_CHANNEL_MAPS["cinc2019"]) if channel_map is None else channel_map
+        if channel_map is None:
+            if dataset_id not in NEWS2_CHANNEL_MAPS:
+                raise ValueError(f"Неизвестная карта каналов NEWS2 для dataset_id={dataset_id!r}")
+            source: Mapping[str, int] = NEWS2_CHANNEL_MAPS[dataset_id]
+        else:
+            source = channel_map
         self._channel_map = dict(source)
         self._scorers = {
             "resp": _score_news2_resp,

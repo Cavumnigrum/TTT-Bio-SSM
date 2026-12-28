@@ -69,6 +69,8 @@ class MonitorStepOutput:
         tilde_s: Непрерывный стандартизованный счёт ``tilde_S_t``.
         p_smooth: Сглаженный или ранговый конформный p-value.
         alarm: Флаг подтверждённой тревоги после ``k_persist`` последовательных окон.
+        ftle: Последняя оценка показателя Ляпунова ``lambda_hat_FTLE`` (по умолчанию ``0.0``).
+        autocorr_a: Последняя оценка ``arctanh``-автокорреляции ``A_t`` (по умолчанию ``0.0``).
     """
 
     t_sec: float
@@ -81,6 +83,8 @@ class MonitorStepOutput:
     tilde_s: float
     p_smooth: float
     alarm: bool
+    ftle: float = 0.0
+    autocorr_a: float = 0.0
 
 
 def _require_nonneg_finite(name: str, value: float) -> float:
@@ -382,6 +386,8 @@ class OnlineAttractorMonitor:
         self._last_stride_elapsed: float = -math.inf
         self._last_gate_g: float = 0.0
         self._last_csd: float = 0.0
+        self._last_ftle: float = 0.0
+        self._last_autocorr_a: float = 0.0
         self._last_cusum_s: float = 0.0
         self._last_tilde_s: float = 0.0
         self._last_p_smooth: float = 1.0
@@ -412,6 +418,8 @@ class OnlineAttractorMonitor:
             tilde_s=float(self._last_tilde_s),
             p_smooth=float(self._last_p_smooth),
             alarm=bool(self._last_alarm),
+            ftle=float(self._last_ftle),
+            autocorr_a=float(self._last_autocorr_a),
         )
 
     def _select_active_rank(self, cal_seq: TokenBatch, n_cal_tokens: int) -> int:
@@ -578,6 +586,8 @@ class OnlineAttractorMonitor:
         self._csd_history.extend(hist_cal)
         self._cusum.fit_calibration(cal_csd_scores)
         self._last_csd = cal_csd_scores[-1]
+        self._last_ftle = cal_metrics[-1].ftle
+        self._last_autocorr_a = cal_metrics[-1].autocorr_a
         self._last_z_nll = 0.0
         self._last_gate_g = 0.0 if self.mode == "frozen" else 1.0
         self._is_calibrated = True
@@ -620,6 +630,8 @@ class OnlineAttractorMonitor:
         z_nll = (metrics.surprise_e - float(self._cal_medians[4])) / nll_denom
 
         self._last_csd = csd_t
+        self._last_ftle = metrics.ftle
+        self._last_autocorr_a = metrics.autocorr_a
         self._last_cusum_s = cusum_s
         self._last_tilde_s = tilde_s
         self._last_p_smooth = p_smooth

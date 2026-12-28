@@ -97,11 +97,11 @@ class CohortBenchmarkMetrics:
 
 @dataclass(frozen=True)
 class _SubjectEventSummary:
-    """Сводка целевого события и границы цензурирования для одного субъекта."""
+    """Сводка целевого события, ``sepsis_onset`` и границы цензурирования для субъекта."""
 
     event_time_sec: float | None
     censor_time_sec: float | None
-    has_sepsis: bool
+    sepsis_onset_sec: float | None
 
 
 @dataclass(frozen=True)
@@ -119,24 +119,28 @@ class _FilteredTrace:
 
 
 def _group_subject_events(events: Sequence[ClinicalEventRecord]) -> dict[str, _SubjectEventSummary]:
-    """Агрегирует события и минимальные метки цензурирования по каждому ``subject_id``."""
-    grouped: dict[str, tuple[float | None, float | None, bool]] = {}
+    """Агрегирует события, ``sepsis_onset`` и минимальные метки цензурирования по субъектам."""
+    grouped: dict[str, tuple[float | None, float | None, float | None]] = {}
     for ev in events:
-        prev_event, prev_censor, prev_sepsis = grouped.get(ev.subject_id, (None, None, False))
+        prev_event, prev_censor, prev_sepsis = grouped.get(ev.subject_id, (None, None, None))
         # Записи vasopressor_censor задают границу цензурирования и не являются клиническим событием.
         if ev.event_type != _CENSOR_EVENT_TYPE and math.isfinite(float(ev.event_time_sec)):
             ev_t = float(ev.event_time_sec)
             prev_event = ev_t if prev_event is None else min(prev_event, ev_t)
+            if ev.event_type == _SEPSIS_EVENT_TYPE:
+                prev_sepsis = ev_t if prev_sepsis is None else min(prev_sepsis, ev_t)
         if ev.censor_time_sec is not None and math.isfinite(float(ev.censor_time_sec)):
             cen_t = float(ev.censor_time_sec)
             prev_censor = cen_t if prev_censor is None else min(prev_censor, cen_t)
-        if ev.event_type == _SEPSIS_EVENT_TYPE:
-            prev_sepsis = True
         grouped[ev.subject_id] = (prev_event, prev_censor, prev_sepsis)
 
     return {
-        sid: _SubjectEventSummary(event_time_sec=ev_t, censor_time_sec=cen_t, has_sepsis=has_sep)
-        for sid, (ev_t, cen_t, has_sep) in grouped.items()
+        sid: _SubjectEventSummary(
+            event_time_sec=ev_t,
+            censor_time_sec=cen_t,
+            sepsis_onset_sec=sep_t,
+        )
+        for sid, (ev_t, cen_t, sep_t) in grouped.items()
     }
 
 
@@ -303,8 +307,14 @@ def compute_cinc2019_utility_score(
     alpha_alarm: float = _DEFAULT_ALPHA_ALARM,
     k_persist: int = 1,
     predictions_by_subject: dict[str, np.ndarray] | None = None,
+    sepsis_onset_shift_sec: float = 0.0,
 ) -> float:
     """Вычисляет официальный нормализованный счёт полезности PhysioNet/CinC 2019.
+
+    Учитывает исключительно события типа ``"sepsis_onset"`` (другие типы событий
+    игнорируются как негативы). Поскольку в разметке PhysioNet/CinC 2019 флаг
+    ``SepsisLabel == 1`` ставится за 6 часов до клинического ``t_sepsis``, для
+    шардов ``CinC2019Adapter`` передавайте ``sepsis_onset_shift_sec = 21600.0``.
 
     Кусочно-линейная функция награды: оптимальное окно ``[-12 ч, -6 ч]`` (пик ``+1.0``
     в ``-6 ч``), затухание до ``0.0`` в ``+3 ч``, штраф ``-0.05`` за ложную тревогу
@@ -316,15 +326,21 @@ def compute_cinc2019_utility_score(
         alpha_alarm: Порог по ``p_values``, если ``predictions_by_subject`` не задан.
         k_persist: Требуемое число последовательных подтверждений для тревоги.
         predictions_by_subject: Необязательные бинарные векторы предсказаний (0/1).
+        sepsis_onset_shift_sec: Сдвиг (в секундах), добавляемый к ``sepsis_onset_sec``
+            для получения клинического ``t_sepsis`` (``21600.0`` для CinC 2019).
 
     Returns:
         Конечный нормализованный ``Utility Score`` (``0.0`` при вырожденном знаменателе).
 
     Raises:
-        ValueError: Если ``k_persist < 1`` или длина предсказаний не совпадает с траекторией.
+        ValueError: Если ``k_persist < 1``, сдвиг неконечен или длина предсказаний неверна.
     """
     if isinstance(k_persist, bool) or not isinstance(k_persist, int) or k_persist < 1:
         raise ValueError(f"Параметр k_persist должен быть int >= 1, получено: {k_persist!r}")
+    if not math.isfinite(float(sepsis_onset_shift_sec)):
+        raise ValueError(
+            f"Параметр sepsis_onset_shift_sec должен быть конечным, получено: {sepsis_onset_shift_sec!r}"
+        )
     event_map = _group_subject_events(events)
 
     u_obs = 0.0
@@ -353,10 +369,12 @@ def compute_cinc2019_utility_score(
             preds = _compute_persistent_binary_preds(raw_hits, k_persist)
             eval_mask = mon_mask
 
-        sepsis_t = None if summary is None else summary.event_time_sec
-        has_sepsis = sepsis_t is not None
+        # Используем строго sepsis_onset_sec, чтобы посторонние типы событий не искажали utility.
+        raw_sepsis_t = None if summary is None else summary.sepsis_onset_sec
+        has_sepsis = raw_sepsis_t is not None
+        sepsis_t = float(raw_sepsis_t) + float(sepsis_onset_shift_sec) if raw_sepsis_t is not None else 0.0
         for idx in np.flatnonzero(eval_mask):
-            delta = float(ts[idx]) - float(sepsis_t) if sepsis_t is not None else 0.0
+            delta = float(ts[idx]) - sepsis_t if has_sepsis else 0.0
             opt_pred = 1 if (has_sepsis and _CINC_DT_EARLY_SEC <= delta <= _CINC_DT_LATE_SEC) else 0
             u_obs += _cinc_step_utility(delta, has_sepsis, int(preds[idx]))
             u_opt += _cinc_step_utility(delta, has_sepsis, opt_pred)
@@ -415,10 +433,11 @@ def _build_filtered_cohorts(
     traces: Sequence[SubjectEvalTrace],
     event_map: dict[str, _SubjectEventSummary],
     per_operation_mode: bool,
-) -> tuple[list[_FilteredTrace], list[_FilteredTrace], int]:
+) -> tuple[list[_FilteredTrace], list[_FilteredTrace], list[SubjectEvalTrace], int]:
     """Применяет анти-утечное цензурирование и отсев холодного старта ко всей когорте."""
     positives: list[_FilteredTrace] = []
     controls: list[_FilteredTrace] = []
+    valid_traces: list[SubjectEvalTrace] = []
     cold_start_excluded = 0
 
     for trace in traces:
@@ -426,6 +445,7 @@ def _build_filtered_cohorts(
         if _is_cold_start_excluded(summary, trace.cal_end_sec):
             cold_start_excluded += 1
             continue
+        valid_traces.append(trace)
 
         censor_t = None if summary is None else summary.censor_time_sec
         _idx, ts, scores, p_vals, ftle, autocorr = _censor_trace_arrays(trace, censor_t)
@@ -470,7 +490,7 @@ def _build_filtered_cohorts(
             )
         )
 
-    return positives, controls, cold_start_excluded
+    return positives, controls, valid_traces, cold_start_excluded
 
 
 def evaluate_cohort_traces(
@@ -481,6 +501,7 @@ def evaluate_cohort_traces(
     per_operation_mode: bool = False,
     *,
     alpha_alarm: float = _DEFAULT_ALPHA_ALARM,
+    sepsis_onset_shift_sec: float = 0.0,
 ) -> CohortBenchmarkMetrics:
     """Оценивает когорту траекторий с жёстким цензурированием и контролем холодного старта.
 
@@ -491,6 +512,7 @@ def evaluate_cohort_traces(
         target_fars_per_day: Целевые уровни FAR (на пациенто-день или на операцию).
         per_operation_mode: Если ``True``, экспозиция контроля измеряется в операциях.
         alpha_alarm: Фиксированный zero-label порог по ``p_values`` (по умолчанию ``0.01``).
+        sepsis_onset_shift_sec: Сдвиг (в с) к ``sepsis_onset_sec`` при расчёте CinC 2019 Utility.
 
     Returns:
         Объект ``CohortBenchmarkMetrics`` без ``ZeroDivisionError`` и ``NaN``.
@@ -501,7 +523,7 @@ def evaluate_cohort_traces(
         raise ValueError(f"Параметр alpha_alarm должен лежать в (0, 1], получено: {alpha_alarm!r}")
 
     event_map = _group_subject_events(events)
-    positives, controls, cold_start_excluded = _build_filtered_cohorts(
+    positives, controls, valid_traces, cold_start_excluded = _build_filtered_cohorts(
         traces, event_map, per_operation_mode=per_operation_mode
     )
     cold_start_ratio = float(cold_start_excluded) / float(len(traces)) if traces else 0.0
@@ -536,9 +558,15 @@ def evaluate_cohort_traces(
         lt_median = 0.0
         lt_iqr = 0.0
 
-    has_sepsis = any(item.has_sepsis for item in event_map.values())
+    has_sepsis = any(item.sepsis_onset_sec is not None for item in event_map.values())
     cinc_utility = (
-        compute_cinc2019_utility_score(traces, events, alpha_alarm=alpha_alarm, k_persist=k_persist)
+        compute_cinc2019_utility_score(
+            valid_traces,
+            events,
+            alpha_alarm=alpha_alarm,
+            k_persist=k_persist,
+            sepsis_onset_shift_sec=sepsis_onset_shift_sec,
+        )
         if has_sepsis
         else None
     )

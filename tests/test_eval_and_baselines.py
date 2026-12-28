@@ -18,15 +18,26 @@ from medaittt.config import ModelConfig, MonitorRegimePreset
 from medaittt.eval import (
     BenchmarkSuiteRunner,
     CohortBenchmarkMetrics,
+    HR_CHANNEL_INDEX,
+    NEWS2_CHANNEL_MAPS,
     News2Baseline,
     NightSignalBaseline,
+    RHR_CHANNEL_INDEX,
     SchefferClassicalCSDBaseline,
     SubjectEvalTrace,
     SupervisedOutOfDomainBaseline,
     compute_cinc2019_utility_score,
     evaluate_cohort_traces,
+    resolve_channel_index,
     run_auricle_linear_probe,
 )
+from medaittt.eval.benchmark import (
+    _aggregate_flr_samples,
+    _compute_cal_end_sec,
+    _monitor_outputs_to_trace,
+    _slice_holdout_batch,
+)
+from medaittt.monitor.online import MonitorStepOutput, OnlineAttractorMonitor
 from medaittt.model.backbone import MedAITTTModel
 from medaittt.model.ettt import LoRAFastState
 from medaittt.shards import (
@@ -624,6 +635,9 @@ def test_benchmark_suite_runner_7_configs_rank_scan_and_reports(tmp_path: Path) 
         entry = report["rank_scan"][rank_key]
         assert entry["status"] == "ok"
         assert math.isfinite(entry["flr"])
+        assert math.isfinite(entry["flr_median"])
+        assert math.isfinite(entry["flr_ratio_of_sums"])
+        assert entry["flr"] == entry["flr_median"]
     for rank_key in ("8", "16"):
         assert report["rank_scan"][rank_key]["status"] == "skipped_exceeds_max_rank"
     for cfg_name in expected_configs:
@@ -651,3 +665,204 @@ def test_events_and_hemodynamics_isolation_boundary() -> None:
         text = py_file.read_text(encoding="utf-8")
         assert "read_events_parquet" not in text, f"Утечка read_events_parquet в {rel}"
         assert "hemodynamics.parquet" not in text, f"Утечка hemodynamics.parquet в {rel}"
+
+
+def test_fix_round1_channel_maps_and_strict_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Проверяет реальные dataset_id в картах каналов, ValueError и выбор RHR/HR в раннере."""
+    assert "stanford_covid" in NEWS2_CHANNEL_MAPS
+    assert "tolife_copd" in NEWS2_CHANNEL_MAPS
+    assert "stanford" not in NEWS2_CHANNEL_MAPS
+    assert "tolife" not in NEWS2_CHANNEL_MAPS
+
+    with pytest.raises(ValueError):
+        News2Baseline(dataset_id="stanford")
+    with pytest.raises(ValueError):
+        News2Baseline(dataset_id="unknown_dataset")
+
+    assert resolve_channel_index(RHR_CHANNEL_INDEX, "stanford_covid", role="RHR") == 1
+    assert resolve_channel_index(HR_CHANNEL_INDEX, "stanford_covid", role="HR") == 0
+    assert resolve_channel_index(RHR_CHANNEL_INDEX, "tolife_copd", role="RHR") == 5
+    assert resolve_channel_index(HR_CHANNEL_INDEX, "synthetic_custom", role="HR") == 0
+    with pytest.raises(ValueError):
+        resolve_channel_index(RHR_CHANNEL_INDEX, "unknown_dataset", role="RHR")
+
+    # Проверяем, что BenchmarkSuiteRunner передаёт RHR=1 и HR=0 для stanford_covid.
+    captured_rhr: list[int] = []
+    captured_hr: list[int] = []
+    orig_ns_init = NightSignalBaseline.__init__
+    orig_sch_init = SchefferClassicalCSDBaseline.__init__
+
+    def _spy_ns_init(self: NightSignalBaseline, rhr_channel_idx: int = 0, **kwargs: Any) -> None:
+        captured_rhr.append(rhr_channel_idx)
+        orig_ns_init(self, rhr_channel_idx=rhr_channel_idx, **kwargs)
+
+    def _spy_sch_init(self: SchefferClassicalCSDBaseline, hr_channel_idx: int = 0, **kwargs: Any) -> None:
+        captured_hr.append(hr_channel_idx)
+        orig_sch_init(self, hr_channel_idx=hr_channel_idx, **kwargs)
+
+    monkeypatch.setattr(NightSignalBaseline, "__init__", _spy_ns_init)
+    monkeypatch.setattr(SchefferClassicalCSDBaseline, "__init__", _spy_sch_init)
+
+    sc_dir = tmp_path / "stanford_covid_shard"
+    t_sec = np.arange(8, dtype=np.float64) * 60.0
+    x_num = np.full((8, NUM_CHANNELS), 70.0, dtype=np.float32)
+    with TokenShardWriter(sc_dir, dataset_id="stanford_covid") as writer:
+        writer.append_subject("sc_1", _make_structured_tokens(t_sec, x_num))
+        writer.finalize()
+    ev_path = sc_dir / "events.parquet"
+    write_events_parquet(ev_path, [])
+
+    model, stage3 = _build_tiny_model_and_stage3(seed=31)
+    preset = MonitorRegimePreset(
+        name="sc_test",
+        dt_nominal_sec=60.0,
+        skip_initial_sec=0.0,
+        t_cal_sec=3.0 * 60.0,
+        window_sec=2.0 * 60.0,
+        stride_sec=60.0,
+        ttt_batch_size=4,
+        max_rank_cap=2,
+        k_persist=2,
+    )
+    runner = BenchmarkSuiteRunner(
+        model=model,
+        stage3=stage3,
+        preset=preset,
+        clinical_rule="nightsignal",
+        rank_scan=(),
+        monitor_n_cal_steps=1,
+    )
+    _ = runner.run(sc_dir, ev_path)
+    assert captured_rhr == [1]
+    assert captured_hr == [0]
+
+
+def test_fix_round1_monitor_separate_ftle_and_autocorr_a() -> None:
+    """Проверяет проброс раздельных ``ftle`` и ``autocorr_a`` из монитора в траекторию."""
+    step_a = MonitorStepOutput(
+        t_sec=60.0,
+        phase="monitoring",
+        is_calibrated=True,
+        active_rank=2,
+        gate_g=1.0,
+        csd_t=0.9,
+        cusum_s=1.2,
+        tilde_s=2.5,
+        p_smooth=0.02,
+        alarm=False,
+        ftle=-0.123,
+        autocorr_a=0.789,
+    )
+    trace = _monitor_outputs_to_trace("s1", [step_a], cal_end_sec=0.0)
+    assert math.isclose(float(trace.csd_ftle[0]), -0.123)
+    assert math.isclose(float(trace.csd_autocorr[0]), 0.789)
+    assert not math.isclose(float(trace.csd_ftle[0]), float(trace.csd_autocorr[0]))
+
+    model, stage3 = _build_tiny_model_and_stage3(seed=41)
+    t_sec = np.arange(14, dtype=np.float64) * 60.0
+    x_num = np.random.default_rng(41).normal(0.0, 0.5, size=(14, NUM_CHANNELS)).astype(np.float32)
+    preset = MonitorRegimePreset(
+        name="ftle_plumb",
+        dt_nominal_sec=60.0,
+        skip_initial_sec=0.0,
+        t_cal_sec=5.0 * 60.0,
+        window_sec=4.0 * 60.0,
+        stride_sec=60.0,
+        ttt_batch_size=4,
+        max_rank_cap=2,
+        k_persist=2,
+    )
+    mon = OnlineAttractorMonitor(model=model, stage3=stage3, preset=preset, mode="frozen", n_cal_steps=1)
+    outs = [o for o in mon.run_subject(_make_token_batch(t_sec, x_num)) if o.phase == "monitoring"]
+    assert outs
+    assert all(math.isfinite(o.ftle) and math.isfinite(o.autocorr_a) for o in outs)
+    assert any(o.autocorr_a != o.csd_t or o.ftle != o.csd_t for o in outs)
+
+
+def test_fix_round1_cinc_filtering_cold_start_and_shift() -> None:
+    """Проверяет фильтр ``sepsis_onset``, исключение холодного старта и сдвиг ``+6 ч``."""
+    h = 3600.0
+    # Позитив с двумя событиями: hypotension в 1ч игнорируется, берётся sepsis_onset в 14ч + 6ч = 20ч.
+    # На t=14ч при сдвиге +6ч delta = -6ч -> оптимальный пик +1.0!
+    pos_tr = _make_trace("p_mix", [14.0 * h, 23.0 * h], [0.0, 0.0], [0.001, 1.0], cal_end_sec=0.0)
+    # Субъект с единственным событием hypotension НЕ должен трактоваться как sepsis позитив.
+    non_sep_tr = _make_trace("p_hypo", [10.0 * h], [0.0], [0.001], cal_end_sec=0.0)
+    # Субъект холодного старта (sepsis_onset <= cal_end_sec) должен исключаться из utility.
+    cs_tr = _make_trace("p_cs", [0.0, 2.0 * h], [0.0, 0.0], [1.0, 1.0], cal_end_sec=5.0 * h)
+    events = [
+        ClinicalEventRecord("p_mix", event_time_sec=1.0 * h, event_type="hypotension"),
+        ClinicalEventRecord("p_mix", event_time_sec=14.0 * h, event_type="sepsis_onset"),
+        ClinicalEventRecord("p_hypo", event_time_sec=10.0 * h, event_type="hypotension"),
+        ClinicalEventRecord("p_cs", event_time_sec=2.0 * h, event_type="sepsis_onset"),
+    ]
+
+    # Проверяем compute_cinc2019_utility_score напрямую со сдвигом +6ч (21600 с).
+    # p_mix: t=14ч (delta=-6ч, pred=1 -> +1.0, opt=+1.0, inact=0.0),
+    #        t=23ч (delta=+3ч, pred=0 -> -2.0, opt=0.0, inact=-2.0)
+    # p_hypo: без sepsis_onset, t=10ч (pred=1 -> -0.05, opt=0.0, inact=0.0)
+    u_shift = compute_cinc2019_utility_score(
+        [pos_tr, non_sep_tr],
+        events,
+        predictions_by_subject={"p_mix": np.array([1, 0]), "p_hypo": np.array([1])},
+        sepsis_onset_shift_sec=21600.0,
+    )
+    expected_u = ((1.0 - 2.0 - 0.05) - (-2.0)) / ((1.0 + 0.0) - (-2.0))
+    assert math.isclose(u_shift, expected_u, rel_tol=1e-9)
+
+    # В evaluate_cohort_traces холодный старт p_cs исключается, поэтому utility совпадает с расчётом без p_cs.
+    m_with_cs = evaluate_cohort_traces(
+        [pos_tr, non_sep_tr, cs_tr],
+        events,
+        k_persist=1,
+        sepsis_onset_shift_sec=21600.0,
+    )
+    m_no_cs = evaluate_cohort_traces(
+        [pos_tr, non_sep_tr],
+        events,
+        k_persist=1,
+        sepsis_onset_shift_sec=21600.0,
+    )
+    assert m_with_cs.cinc2019_utility is not None
+    assert math.isclose(m_with_cs.cinc2019_utility, float(m_no_cs.cinc2019_utility or 0.0), rel_tol=1e-12)
+    assert math.isclose(m_with_cs.cold_start_excluded_ratio, 1.0 / 3.0)
+
+
+def test_fix_round1_cal_end_valid_token_and_flr_no_fallback_robust_agg() -> None:
+    """Проверяет ``cal_end_sec`` по валидному токену, отказ от fallback в ``FLR`` и медиану."""
+    preset = MonitorRegimePreset(
+        name="cal_end_test",
+        dt_nominal_sec=60.0,
+        skip_initial_sec=100.0,
+        t_cal_sec=300.0,
+        window_sec=120.0,
+        stride_sec=60.0,
+        ttt_batch_size=4,
+        max_rank_cap=2,
+        k_persist=2,
+    )
+    t_sec = np.array([0.0, 500.0, 600.0, 950.0], dtype=np.float64)
+    x_num = np.zeros((4, NUM_CHANNELS), dtype=np.float32)
+    batch = _make_token_batch(t_sec, x_num)
+    masked_valid = torch.tensor([False, True, True, True], dtype=torch.bool)
+    batch_lead_invalid = TokenBatch(**{**{k: getattr(batch, k) for k in batch.__dataclass_fields__}, "valid_mask": masked_valid})
+
+    cal_end = _compute_cal_end_sec(batch_lead_invalid, preset)
+    assert math.isclose(cal_end, 500.0 + 100.0 + 300.0)
+
+    # При <= min_horizon точек после cal_end _slice_holdout_batch обязан вернуть None (без fallback).
+    assert _slice_holdout_batch(batch_lead_invalid, cal_end, min_horizon=1) is None
+
+    # Один экстремальный выброс 1e12 не должен доминировать над медианой и отношением сумм.
+    agg = _aggregate_flr_samples(
+        [
+            {"bits_learned_per_step": 2.0, "bits_forgotten_per_step": 0.2, "flr": 0.1},
+            {"bits_learned_per_step": 3.0, "bits_forgotten_per_step": 0.3, "flr": 0.1},
+            {"bits_learned_per_step": 0.0, "bits_forgotten_per_step": 1.0, "flr": 1e12},
+        ]
+    )
+    assert math.isclose(agg["flr_median"], 0.1, rel_tol=1e-12)
+    assert math.isclose(agg["flr"], 0.1, rel_tol=1e-12)
+    assert math.isclose(agg["flr_ratio_of_sums"], 1.5 / 5.0, rel_tol=1e-12)
