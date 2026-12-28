@@ -20,8 +20,13 @@ on:
         required: false
         default: ""
         type: string
+      shard_slugs:
+        description: "Список slug'ов датасетов шардов через запятую (опционально)"
+        required: false
+        default: ""
+        type: string
       execute:
-        description: "Реально выполнять kaggle kernels push (false = dry_run)"
+        description: "Реально выполнять push на Kaggle (false = dry_run)"
         required: false
         default: "false"
         type: choice
@@ -43,29 +48,58 @@ jobs:
     env:
       KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
       KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      INPUT_ACTION: ${{ github.event.inputs.action }}
+      INPUT_REMAINING_HOURS: ${{ github.event.inputs.remaining_hours }}
+      INPUT_SHARD_SLUGS: ${{ github.event.inputs.shard_slugs }}
+      INPUT_EXECUTE: ${{ github.event.inputs.execute }}
+      VAR_AUTOPILOT_EXECUTE: ${{ vars.AUTOPILOT_EXECUTE }}
+      VAR_SHARD_SLUGS: ${{ vars.MEDAITTT_SHARD_SLUGS }}
     steps:
       - name: Checkout repository code
         uses: actions/checkout@v4
         with:
           path: code
 
-      - name: Checkout isolated autopilot-state branch
+      - name: Checkout existing autopilot-state branch
+        id: state_checkout
+        uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          ref: autopilot-state
+          path: state
+          fetch-depth: 1
+          persist-credentials: true
+
+      - name: Initialize autopilot-state only when branch does not exist
+        if: steps.state_checkout.outcome == 'failure'
         shell: bash
         run: |
           set -euo pipefail
-          git clone --depth 1 --branch autopilot-state "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" state || (
-            mkdir -p state
-            cd state
-            git init -b autopilot-state
-            git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
-          )
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)"
+          set +e
+          git -c "http.extraheader=${AUTH_HEADER}" ls-remote --exit-code --heads "https://github.com/${GITHUB_REPOSITORY}.git" autopilot-state >/dev/null 2>&1
+          LS_EXIT=$?
+          set -e
+          if [ "${LS_EXIT}" -eq 0 ]; then
+            echo "Ветка autopilot-state существует, но checkout завершился ошибкой сети — прерываем во избежание сброса состояния." >&2
+            exit 1
+          fi
+          if [ "${LS_EXIT}" -ne 2 ]; then
+            echo "Не удалось проверить наличие ветки autopilot-state (exit=${LS_EXIT}) — прерываем." >&2
+            exit 1
+          fi
+          mkdir -p state
+          cd state
+          git init -b autopilot-state
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
 
       - name: Setup Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Install Kaggle CLI dependencies and package
+      - name: Install Kaggle CLI dependencies and lightweight package
         shell: bash
         run: |
           set -euo pipefail
@@ -78,40 +112,62 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          EFFECTIVE_EXECUTE="false"
+          if [ "${VAR_AUTOPILOT_EXECUTE}" = "true" ] || [ "${INPUT_EXECUTE}" = "true" ]; then
+            EFFECTIVE_EXECUTE="true"
+          fi
+          RAW_SLUGS="${INPUT_SHARD_SLUGS:-${VAR_SHARD_SLUGS}}"
+          SHARD_ARGS=()
+          if [ -n "${RAW_SLUGS}" ]; then
+            IFS=',' read -r -a SLUG_ARRAY <<< "${RAW_SLUGS}"
+            for raw_slug in "${SLUG_ARRAY[@]}"; do
+              trimmed="$(printf '%s' "${raw_slug}" | xargs)"
+              if [ -n "${trimmed}" ]; then
+                SHARD_ARGS+=(--shard-slug "${trimmed}")
+              fi
+            done
+          fi
           python -m build --wheel --outdir code/dist code
-          medaittt kaggle-make --username "${KAGGLE_USERNAME}" --out-dir state/kaggle-pkg --wheel code/dist/*.whl
-          kaggle datasets version -p state/kaggle-pkg/code-dataset -m "Automated wheel deploy" || kaggle datasets create -p state/kaggle-pkg/code-dataset
+          medaittt kaggle-make --username "${KAGGLE_USERNAME}" --out-dir state/kaggle-pkg --wheel code/dist/*.whl "${SHARD_ARGS[@]}"
+          if [ "${EFFECTIVE_EXECUTE}" = "true" ]; then
+            kaggle datasets version -p state/kaggle-pkg/code-dataset -m "Automated wheel deploy" || kaggle datasets create -p state/kaggle-pkg/code-dataset
+          else
+            echo "dry_run: пропуск kaggle datasets version/create"
+          fi
 
       - name: Run autopilot step
         id: run_step
         shell: bash
         run: |
           set -euo pipefail
-          ACTION="${{ github.event.inputs.action || 'step' }}"
-          EXECUTE_FLAG=""
-          if [[ "${{ vars.AUTOPILOT_EXECUTE }}" == "true" || "${{ github.event.inputs.execute }}" == "true" ]]; then
-            EXECUTE_FLAG="--execute"
+          ACTION="${INPUT_ACTION:-step}"
+          EXECUTE_ARGS=()
+          if [ "${VAR_AUTOPILOT_EXECUTE}" = "true" ] || [ "${INPUT_EXECUTE}" = "true" ]; then
+            EXECUTE_ARGS=(--execute)
           fi
           REM_ARGS=()
-          if [[ -n "${{ github.event.inputs.remaining_hours }}" ]]; then
-            REM_ARGS=(--remaining-hours "${{ github.event.inputs.remaining_hours }}")
+          if [ -n "${INPUT_REMAINING_HOURS}" ]; then
+            REM_ARGS=(--remaining-hours "${INPUT_REMAINING_HOURS}")
           fi
           WHEEL_ARGS=()
-          if [[ "${ACTION}" == "deploy-code" ]]; then
+          if [ "${ACTION}" = "deploy-code" ]; then
             WHEEL_PATH="$(ls code/dist/medaittt-*.whl | head -n 1)"
             WHEEL_ARGS=(--wheel "${WHEEL_PATH}")
           fi
-          medaittt autopilot-step \
+          STEP_JSON="$(medaittt autopilot-step \
             --state state/state.json \
             --kernels-dir state/kaggle-pkg/kernels \
             --username "${KAGGLE_USERNAME}" \
             --action "${ACTION}" \
-            ${EXECUTE_FLAG} \
+            "${EXECUTE_ARGS[@]}" \
             "${REM_ARGS[@]}" \
-            "${WHEEL_ARGS[@]}"
+            "${WHEEL_ARGS[@]}")"
+          printf '%s\n' "${STEP_JSON}"
+          SHOULD_OPEN="$(printf '%s' "${STEP_JSON}" | python -c "import json, sys; print(str(bool(json.load(sys.stdin).get('should_open_issue', False))).lower())")"
+          printf 'should_open_issue=%s\n' "${SHOULD_OPEN}" >> "${GITHUB_OUTPUT}"
 
       - name: Open GitHub Issue on PAUSED_NEEDS_HUMAN
-        if: always()
+        if: always() && steps.run_step.outputs.should_open_issue == 'true'
         uses: actions/github-script@v7
         with:
           script: |
@@ -120,6 +176,16 @@ jobs:
             if (!fs.existsSync(statePath)) return;
             const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
             if (state.status !== 'PAUSED_NEEDS_HUMAN' || !state.issue_payload) return;
+            const existing = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: 'autopilot',
+            });
+            const hasOpenPause = existing.data.some(
+              (issue) => typeof issue.title === 'string' && issue.title.startsWith('[Autopilot] PAUSED_NEEDS_HUMAN')
+            );
+            if (hasOpenPause) return;
             await github.rest.issues.create({
               owner: context.repo.owner,
               repo: context.repo.repo,
@@ -134,11 +200,15 @@ jobs:
         run: |
           set -euo pipefail
           cd state
-          if [[ -z "$(git status --porcelain)" ]]; then
+          if [ ! -d .git ]; then
+            exit 0
+          fi
+          if [ -z "$(git status --porcelain)" ]; then
             exit 0
           fi
           git config user.name "medaittt-autopilot"
           git config user.email "autopilot@users.noreply.github.com"
           git add -A
           git commit -m "chore(autopilot): update state.json"
-          git push origin HEAD:autopilot-state
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)"
+          git -c "http.extraheader=${AUTH_HEADER}" push origin HEAD:autopilot-state

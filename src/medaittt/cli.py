@@ -1,4 +1,4 @@
-"""Единый CLI MedAITTT: shard, train-session, calibrate-stage3, eval-benchmark, kaggle-make, autopilot-step."""
+"""Единый CLI MedAITTT с ленивыми импортами тяжёлых библиотек для лёгкого CI."""
 
 from __future__ import annotations
 
@@ -8,94 +8,16 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
 
-import torch
-
-from medaittt.config import REGIME_PRESETS, ModelConfig
-from medaittt.eval.benchmark import BenchmarkSuiteRunner
 from medaittt.kaggle.autopilot import AutopilotOrchestrator
 from medaittt.kaggle.generator import KagglePackageGenerator, wait_for_dataset_file_size
-from medaittt.model.backbone import MedAITTTModel
-from medaittt.shards.adapters import (
-    AuricleAdapter,
-    BigIdeasGlycemicAdapter,
-    CinC2019Adapter,
-    DatasetAdapter,
-    MIMICWaveformStreamAdapter,
-    MySeizureGaugeAdapter,
-    PerHeartAdapter,
-    StanfordCovidAdapter,
-    SyntheticBifurcationAdapter,
-    TolifeCopdAdapter,
-    VitalDBAdapter,
-    WearablePretrainAdapter,
-    WichersCSDAdapter,
-    compile_adapter_to_shard,
+
+_REGIME_CHOICES: tuple[str, ...] = (
+    "intraop_fast",
+    "icu_hourly",
+    "wearable_5min",
+    "wearable_short",
+    "chronic_daily",
 )
-from medaittt.shards.io import TokenShardReader
-from medaittt.train.sampler import DeterministicShardSampler
-from medaittt.train.stages import (
-    CheckpointFingerprintMismatchError,
-    TrainSessionConfig,
-    load_stage3_artifacts,
-    run_stage3_calibration,
-    save_stage3_artifacts,
-)
-from medaittt.train.stages import TimeBudgetSessionRunner
-
-
-def _build_model_config(preset: str) -> ModelConfig:
-    """Создаёт ``ModelConfig`` по имени пресета (``tiny`` или ``base_12m``)."""
-    if preset == "tiny":
-        return ModelConfig.tiny()
-    if preset == "base_12m":
-        return ModelConfig.base_12m()
-    raise ValueError(f"Неизвестный пресет модели: {preset!r}. Ожидается 'tiny' или 'base_12m'.")
-
-
-def _build_adapter(args: argparse.Namespace) -> DatasetAdapter:
-    """Создаёт адаптер датасета по флагам CLI ``shard``."""
-    if args.synthetic or args.dataset == "synthetic_bifurcation":
-        return SyntheticBifurcationAdapter(
-            n_subjects=args.n_subjects,
-            n_tokens=args.n_tokens,
-            cal_tokens=args.cal_tokens,
-            dt_sec=args.dt_sec,
-            seed=args.seed,
-        )
-    if args.input_dir is None:
-        raise ValueError("Для несинтетического адаптера требуется указать --input-dir.")
-    root = Path(args.input_dir)
-    registry: dict[str, DatasetAdapter] = {
-        "cinc2019": CinC2019Adapter(root),
-        "vitaldb": VitalDBAdapter(root),
-        "auricle": AuricleAdapter(root),
-        "stanford_covid": StanfordCovidAdapter(root),
-        "tolife_copd": TolifeCopdAdapter(root),
-        "perheart": PerHeartAdapter(root),
-        "my_seizure_gauge": MySeizureGaugeAdapter(root),
-        "big_ideas_glycemic": BigIdeasGlycemicAdapter(root),
-        "mimic_waveform": MIMICWaveformStreamAdapter(root),
-        "wearable_pretrain": WearablePretrainAdapter(root),
-        "wichers_csd": WichersCSDAdapter(root),
-    }
-    if args.dataset not in registry:
-        raise ValueError(f"Неизвестный адаптер --dataset={args.dataset!r}. Доступны: {sorted(registry)}")
-    return registry[args.dataset]
-
-
-def _load_model_from_checkpoint(checkpoint_path: Path, preset: str) -> MedAITTTModel:
-    """Загружает ``MedAITTTModel`` с ``weights_only=True`` и строгой сверкой отпечатка."""
-    cfg = _build_model_config(preset)
-    model = MedAITTTModel(cfg)
-    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
-    ckpt_fp = str(ckpt.get("model_config_fingerprint", ""))
-    expected_fp = cfg.fingerprint()
-    if ckpt_fp != expected_fp:
-        raise CheckpointFingerprintMismatchError(
-            f"Несовпадение model_config_fingerprint в {checkpoint_path}: {ckpt_fp} != {expected_fp}"
-        )
-    model.load_state_dict(ckpt["model_state_dict"])
-    return model
 
 
 def _resolve_clinical_rule(
@@ -117,17 +39,110 @@ def _resolve_clinical_rule(
     return "news2"
 
 
+def _build_model_config(preset: str) -> object:
+    """Лениво создаёт ``ModelConfig`` по имени пресета (``tiny`` или ``base_12m``)."""
+    from medaittt.config import ModelConfig
+
+    if preset == "tiny":
+        return ModelConfig.tiny()
+    if preset == "base_12m":
+        return ModelConfig.base_12m()
+    raise ValueError(f"Неизвестный пресет модели: {preset!r}. Ожидается 'tiny' или 'base_12m'.")
+
+
 def _cmd_shard(args: argparse.Namespace) -> int:
-    """Выполняет подкоманду ``medaittt shard``."""
-    adapter = _build_adapter(args)
+    """Выполняет подкоманду ``medaittt shard`` (ленивый импорт адаптеров и pyarrow)."""
+    from medaittt.shards.adapters import (
+        AuricleAdapter,
+        BigIdeasGlycemicAdapter,
+        CinC2019Adapter,
+        DatasetAdapter,
+        MIMICWaveformStreamAdapter,
+        MySeizureGaugeAdapter,
+        PerHeartAdapter,
+        StanfordCovidAdapter,
+        SyntheticBifurcationAdapter,
+        TolifeCopdAdapter,
+        VitalDBAdapter,
+        WearablePretrainAdapter,
+        WichersCSDAdapter,
+        compile_adapter_to_shard,
+    )
+
+    adapter: DatasetAdapter
+    if args.synthetic or args.dataset == "synthetic_bifurcation":
+        adapter = SyntheticBifurcationAdapter(
+            n_subjects=args.n_subjects,
+            n_tokens=args.n_tokens,
+            cal_tokens=args.cal_tokens,
+            dt_sec=args.dt_sec,
+            seed=args.seed,
+        )
+    else:
+        if args.input_dir is None:
+            raise ValueError("Для несинтетического адаптера требуется указать --input-dir.")
+        root = Path(args.input_dir)
+        registry: dict[str, DatasetAdapter] = {
+            "cinc2019": CinC2019Adapter(root),
+            "vitaldb": VitalDBAdapter(root),
+            "auricle": AuricleAdapter(root),
+            "stanford_covid": StanfordCovidAdapter(root),
+            "tolife_copd": TolifeCopdAdapter(root),
+            "perheart": PerHeartAdapter(root),
+            "my_seizure_gauge": MySeizureGaugeAdapter(root),
+            "big_ideas_glycemic": BigIdeasGlycemicAdapter(root),
+            "mimic_waveform": MIMICWaveformStreamAdapter(root),
+            "wearable_pretrain": WearablePretrainAdapter(root),
+            "wichers_csd": WichersCSDAdapter(root),
+        }
+        if args.dataset not in registry:
+            raise ValueError(f"Неизвестный адаптер --dataset={args.dataset!r}. Доступны: {sorted(registry)}")
+        adapter = registry[args.dataset]
+
     out_dir = compile_adapter_to_shard(adapter, Path(args.out_dir), write_events=not args.no_events)
     print(f"Шард сохранён: {out_dir}")
     return 0
 
 
+def _load_model_from_checkpoint(checkpoint_path: Path, preset: str) -> object:
+    """Лениво загружает ``MedAITTTModel`` с ``weights_only=True`` и сверкой отпечатка."""
+    import torch
+
+    from medaittt.config import ModelConfig
+    from medaittt.model.backbone import MedAITTTModel
+    from medaittt.train.stages import CheckpointFingerprintMismatchError
+
+    cfg = _build_model_config(preset)
+    assert isinstance(cfg, ModelConfig)
+    model = MedAITTTModel(cfg)
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    ckpt_fp = str(ckpt.get("model_config_fingerprint", ""))
+    expected_fp = cfg.fingerprint()
+    if ckpt_fp != expected_fp:
+        raise CheckpointFingerprintMismatchError(
+            f"Несовпадение model_config_fingerprint в {checkpoint_path}: {ckpt_fp} != {expected_fp}"
+        )
+    model.load_state_dict(ckpt["model_state_dict"])
+    return model
+
+
 def _cmd_train_session(args: argparse.Namespace) -> int:
-    """Выполняет подкоманду ``medaittt train-session``."""
+    """Выполняет подкоманду ``medaittt train-session`` (ленивый импорт torch)."""
+    import torch
+
+    from medaittt.config import ModelConfig
+    from medaittt.model.backbone import MedAITTTModel
+    from medaittt.shards.io import TokenShardReader
+    from medaittt.train.sampler import DeterministicShardSampler
+    from medaittt.train.stages import (
+        CheckpointFingerprintMismatchError,
+        TimeBudgetSessionRunner,
+        TrainSessionConfig,
+        load_stage3_artifacts,
+    )
+
     cfg = _build_model_config(args.preset)
+    assert isinstance(cfg, ModelConfig)
     model = MedAITTTModel(cfg)
     if args.init_from is not None:
         init_ckpt = torch.load(Path(args.init_from), map_location="cpu", weights_only=True)
@@ -182,8 +197,16 @@ def _cmd_train_session(args: argparse.Namespace) -> int:
 
 
 def _cmd_calibrate_stage3(args: argparse.Namespace) -> int:
-    """Выполняет подкоманду ``medaittt calibrate-stage3``."""
+    """Выполняет подкоманду ``medaittt calibrate-stage3`` (ленивый импорт torch)."""
+    import torch
+
+    from medaittt.model.backbone import MedAITTTModel
+    from medaittt.shards.io import TokenShardReader
+    from medaittt.train.sampler import DeterministicShardSampler
+    from medaittt.train.stages import run_stage3_calibration, save_stage3_artifacts
+
     model = _load_model_from_checkpoint(Path(args.checkpoint), args.preset)
+    assert isinstance(model, MedAITTTModel)
     readers = [TokenShardReader(Path(p)) for p in args.shard_dir]
     try:
         sampler = DeterministicShardSampler(readers, split=args.split, seq_len=args.seq_len)
@@ -205,10 +228,16 @@ def _cmd_calibrate_stage3(args: argparse.Namespace) -> int:
 
 
 def _cmd_eval_benchmark(args: argparse.Namespace) -> int:
-    """Выполняет подкоманду ``medaittt eval-benchmark``."""
+    """Выполняет подкоманду ``medaittt eval-benchmark`` (ленивый импорт torch/sklearn/lgbm)."""
+    from medaittt.config import REGIME_PRESETS
+    from medaittt.eval.benchmark import BenchmarkSuiteRunner
+    from medaittt.model.backbone import MedAITTTModel
+    from medaittt.train.stages import load_stage3_artifacts
+
     shard_dir = Path(args.shard_dir)
     events_path = Path(args.events) if args.events is not None else shard_dir / "events.parquet"
     model = _load_model_from_checkpoint(Path(args.checkpoint), args.preset)
+    assert isinstance(model, MedAITTTModel)
     stage3 = load_stage3_artifacts(
         Path(args.stage3),
         map_location="cpu",
@@ -218,6 +247,8 @@ def _cmd_eval_benchmark(args: argparse.Namespace) -> int:
     for block, basis in zip(model.ettt_layers, stage3.svd_bases):
         block.install_gradient_svd_basis(basis.u1_init, basis.v1_init, basis.u2_init, basis.v2_init)
 
+    if args.regime not in REGIME_PRESETS:
+        raise ValueError(f"Неизвестный пресет режима: {args.regime!r}")
     preset = REGIME_PRESETS[args.regime]
     clinical_rule = _resolve_clinical_rule(args.clinical_rule, shard_dir)
     rank_scan = tuple(int(tok.strip()) for tok in args.rank_scan.split(",") if tok.strip())
@@ -237,7 +268,7 @@ def _cmd_eval_benchmark(args: argparse.Namespace) -> int:
 
 
 def _cmd_kaggle_make(args: argparse.Namespace) -> int:
-    """Выполняет подкоманду ``medaittt kaggle-make``."""
+    """Выполняет подкоманду ``medaittt kaggle-make`` (строго stdlib)."""
     gen = KagglePackageGenerator(args.username)
     out_root = Path(args.out_dir)
     if args.wheel is not None:
@@ -253,7 +284,7 @@ def _cmd_kaggle_make(args: argparse.Namespace) -> int:
 
 
 def _cmd_autopilot_step(args: argparse.Namespace) -> int:
-    """Выполняет подкоманду ``medaittt autopilot-step``."""
+    """Выполняет подкоманду ``medaittt autopilot-step`` (строго stdlib)."""
     orch = AutopilotOrchestrator(
         state_path=Path(args.state),
         kernels_dir=Path(args.kernels_dir),
@@ -270,24 +301,25 @@ def _cmd_autopilot_step(args: argparse.Namespace) -> int:
                 filename=wheel_path.name,
                 expected_bytes=wheel_path.stat().st_size,
             )
-    result = orch.step(action=args.action, remaining_gpu_hours=args.remaining_hours)
-    print(
-        json.dumps(
-            {
-                "action": result.action,
-                "status": result.state.status,
-                "planned_hours": result.planned_hours,
-                "planned_commands": result.planned_commands,
-                "message": result.message,
-            },
-            ensure_ascii=False,
-        )
+    result = orch.step(
+        action=args.action,
+        remaining_gpu_hours=args.remaining_hours,
+        slot_override=args.slot,
     )
+    payload = {
+        "action": result.action,
+        "status": result.state.status,
+        "planned_hours": result.planned_hours,
+        "planned_commands": result.planned_commands,
+        "should_open_issue": result.should_open_issue,
+        "message": result.message,
+    }
+    print(json.dumps(payload, ensure_ascii=False))
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Строит парсер аргументов командной строки ``medaittt``."""
+    """Строит парсер аргументов командной строки ``medaittt`` без тяжёлых импортов."""
     parser = argparse.ArgumentParser(prog="medaittt", description="CLI ядра MedAITTT (Очередь 1).")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -346,7 +378,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--stage3", required=True)
     p_eval.add_argument("--out-dir", required=True)
     p_eval.add_argument("--preset", choices=("tiny", "base_12m"), default="tiny")
-    p_eval.add_argument("--regime", choices=tuple(REGIME_PRESETS.keys()), default="intraop_fast")
+    p_eval.add_argument("--regime", choices=_REGIME_CHOICES, default="intraop_fast")
     p_eval.add_argument("--clinical-rule", choices=("auto", "news2", "nightsignal"), default="auto")
     p_eval.add_argument("--rank-scan", default="1,2,4,8,16")
     p_eval.add_argument("--train-shard-dir", default=None)
@@ -369,6 +401,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument("--username", required=True)
     p_auto.add_argument("--action", choices=("step", "continue", "pause", "deploy-code"), default="step")
     p_auto.add_argument("--remaining-hours", type=float, default=None)
+    p_auto.add_argument("--slot", default=None, help="Явный выбор слота при continue.")
     p_auto.add_argument("--execute", action="store_true", help="Отключает режим dry_run по умолчанию.")
     p_auto.add_argument("--wheel", default=None)
     p_auto.add_argument("--dataset-slug", default=None)

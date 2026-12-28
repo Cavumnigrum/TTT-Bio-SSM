@@ -66,7 +66,7 @@ def _write_session_json(
 
 
 def test_ping_pong_topology_and_no_secrets_no_bom(tmp_path: Path) -> None:
-    """Проверяет зеркальную топологию Ping-Pong, CPU-шардинг, отсутствие секретов и BOM."""
+    """Проверяет зеркальную топологию Ping-Pong, CPU-шардинг, лицензии, отсутствие секретов и BOM."""
     gen = KagglePackageGenerator("meduser")
     fake_whl = tmp_path / "medaittt-0.1.0-py3-none-any.whl"
     fake_whl.write_bytes(b"wheel-bytes-payload")
@@ -76,13 +76,25 @@ def test_ping_pong_topology_and_no_secrets_no_bom(tmp_path: Path) -> None:
     assert code_meta["id"] == "meduser/medaittt-code"
     assert (code_dir / fake_whl.name).read_bytes() == b"wheel-bytes-payload"
 
-    shard_dirs = gen.generate_cloud_sharding_kernels(tmp_path / "sharding", public_datasets=True)
-    assert len(shard_dirs) >= 1
+    shard_dirs = gen.generate_cloud_sharding_kernels(
+        tmp_path / "sharding",
+        public_datasets=True,
+        source_dataset_slugs={"cinc2019": "physionet/cinc2019-raw"},
+        license_overrides={"stanford_covid": "CC-BY-4.0"},
+    )
+    assert len(shard_dirs) == 3
     for shard_kernel_dir in shard_dirs:
         s_meta = json.loads((shard_kernel_dir / "kernel-metadata.json").read_text(encoding="utf-8"))
         assert s_meta["enable_gpu"] is False
         assert s_meta["enable_internet"] is True
         assert s_meta["is_private"] is False
+        assert s_meta["id"] not in s_meta["dataset_sources"]
+        nb_text = (shard_kernel_dir / s_meta["code_file"]).read_text(encoding="utf-8")
+        assert "CC0-1.0" not in nb_text
+        assert "CC-BY-4.0" in nb_text
+        assert f"{s_meta['id']}-out" in nb_text
+        if s_meta["title"] == "medaittt-shard-clinical":
+            assert "physionet/cinc2019-raw" in s_meta["dataset_sources"]
     _assert_tree_has_no_bom(tmp_path / "sharding")
 
     kernels = gen.generate_ping_pong_kernels(
@@ -112,6 +124,13 @@ def test_ping_pong_topology_and_no_secrets_no_bom(tmp_path: Path) -> None:
         assert meta["enable_internet"] is False
         assert "meduser/medaittt-code" in meta["dataset_sources"]
         assert "meduser/medaittt-shard-tier0" in meta["dataset_sources"]
+
+    # Проверяем продакшен-флаги base_12m и маркер DEFAULT_MAX_HOURS в ноутбуке воркера.
+    nb_a_text = (kernels["medaittt-train-a"] / "medaittt-train-a.ipynb").read_text(encoding="utf-8")
+    assert "DEFAULT_MAX_HOURS = 10.7500" in nb_a_text
+    assert "'--batch-size', '4'" in nb_a_text
+    assert "'--seq-len', '1024'" in nb_a_text
+    assert "'--checkpoint-every', '100'" in nb_a_text
 
     # Проверяем отсутствие секретов во всех сгенерированных файлах ядер и кода.
     for file_path in (tmp_path / "kernels").rglob("*"):
@@ -262,6 +281,10 @@ def test_autopilot_quota_transitions(
         assert push_cmds[0][-1].endswith("medaittt-train-b")
         assert result.state.active_slot == "medaittt-train-b"
         assert result.state.next_slot == "medaittt-train-a"
+        assert expected_hours is not None
+        nb_b_path = kernels_dir / "medaittt-train-b" / "medaittt-train-b.ipynb"
+        assert f"DEFAULT_MAX_HOURS = {expected_hours:.4f}" in nb_b_path.read_text(encoding="utf-8")
+        assert_no_utf8_bom(nb_b_path)
     else:
         assert len(push_cmds) == 0
 
@@ -311,8 +334,11 @@ def test_autopilot_anomalies_dry_run_and_transient_retry(tmp_path: Path) -> None
     )
     nan_res = nan_orch.step(remaining_gpu_hours=25.0)
     assert nan_res.state.status == "PAUSED_NEEDS_HUMAN"
+    assert nan_res.should_open_issue is True
     assert nan_res.state.issue_payload is not None
     assert "nan" in nan_res.state.issue_payload["reason"]
+    nan_repeat = nan_orch.step(remaining_gpu_hours=25.0)
+    assert nan_repeat.should_open_issue is False
 
     # 2. fingerprint_mismatch -> PAUSED_NEEDS_HUMAN.
     fp_state_path = tmp_path / "fp_state.json"
@@ -386,6 +412,26 @@ def test_autopilot_anomalies_dry_run_and_transient_retry(tmp_path: Path) -> None
     assert dry_res.planned_hours == 10.75
     assert any(cmd[:3] == ["kaggle", "kernels", "push"] for cmd in dry_res.planned_commands)
     assert not any(cmd[:3] == ["kaggle", "kernels", "push"] for cmd in dry_cmds)
+    assert dry_res.state.active_slot == "medaittt-train-a"
+    assert dry_res.state.next_slot == "medaittt-train-b"
+    assert "dry_run_push" in dry_res.state.last_decision
+
+    # 3б. dry_run=True из IDLE не должен переводить state.status в RUNNING.
+    dry_idle_path = tmp_path / "dry_idle.json"
+    write_json_utf8_no_bom(
+        dry_idle_path,
+        AutopilotState(status="IDLE", active_slot="medaittt-train-a", next_slot="medaittt-train-a").to_dict(),
+    )
+    dry_idle_res = AutopilotOrchestrator(
+        state_path=dry_idle_path,
+        kernels_dir=kernels_dir,
+        kaggle_username="tester",
+        cli_runner=dry_cli,
+        work_download_dir=tmp_path / "dl_dry_idle",
+    ).step(remaining_gpu_hours=20.0)
+    assert dry_idle_res.state.status == "IDLE"
+    assert dry_idle_res.state.active_slot == "medaittt-train-a"
+    assert dry_idle_res.planned_hours == 10.75
 
     # 4. Однократный ретрай на ошибке Kaggle CLI, затем пауза при повторном сбое.
     retry_state_path = tmp_path / "retry_state.json"
@@ -538,3 +584,163 @@ def test_cli_end_to_end_smoke_cpu(tmp_path: Path) -> None:
     report = json.loads(report_path.read_text(encoding="utf-8"))
     assert "clinical_rule_nightsignal" in report["configurations"]
     assert "full_medaittt" in report["configurations"]
+
+
+def test_cli_lazy_imports_and_workflow_injection_safety() -> None:
+    """Проверяет отсутствие импорта torch/numpy в medaittt.cli и безопасность autopilot.yml."""
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, medaittt.cli; assert 'torch' not in sys.modules; assert 'numpy' not in sys.modules",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc.returncode == 0, f"CLI тянет тяжёлые импорты при старте:\n{proc.stderr}"
+
+    wf_path = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "autopilot.yml"
+    wf_text = wf_path.read_text(encoding="utf-8")
+    assert_no_utf8_bom(wf_path)
+    assert "listForRepo" in wf_text
+    assert "actions/checkout@v4" in wf_text
+    assert "x-access-token:${{ secrets.GITHUB_TOKEN }}" not in wf_text
+
+    # Проверяем, что ни один run:-блок не интерполирует github.event.inputs напрямую.
+    in_run_block = False
+    run_indent = 0
+    for line_no, line in enumerate(wf_text.splitlines(), start=1):
+        stripped = line.lstrip()
+        indent = len(line) - len(stripped)
+        if in_run_block and stripped and indent <= run_indent:
+            in_run_block = False
+        if stripped.startswith("run:"):
+            in_run_block = True
+            run_indent = indent
+            assert "github.event.inputs" not in stripped, f"Инъекция в run: на строке {line_no}"
+            continue
+        if in_run_block:
+            assert "github.event.inputs" not in line, f"Инъекция в run-блоке на строке {line_no}: {line}"
+            assert "${{ vars." not in line, f"Прямая интерполяция vars в run-блоке на строке {line_no}"
+
+
+def test_autopilot_stale_session_cleanup_quota_deduction_and_continue_slot(tmp_path: Path) -> None:
+    """Проверяет очистку старого session.json, списание elapsed_sec и перезапуск active_slot."""
+    kernels_dir = _make_fake_kaggle_dir(tmp_path)
+
+    # 1. Старый session.json удаляется перед output; если скачивание не дало новый файл -> ретрай.
+    stale_dl = tmp_path / "dl_stale" / "medaittt-train-a"
+    stale_dl.mkdir(parents=True, exist_ok=True)
+    _write_session_json(stale_dl, last_loss=0.5, config_fingerprint="fp_old")
+    (stale_dl / "metrics.jsonl").write_text('{"loss": 0.5}\n', encoding="utf-8")
+    stale_state_path = tmp_path / "stale_state.json"
+    write_json_utf8_no_bom(
+        stale_state_path,
+        AutopilotState(status="RUNNING", active_slot="medaittt-train-a", next_slot="medaittt-train-b").to_dict(),
+    )
+
+    def empty_output_cli(cmd: list[str]) -> str:
+        if cmd[:3] == ["kaggle", "kernels", "status"]:
+            return 'tester/medaittt-train-a has status "complete"'
+        if cmd[:3] == ["kaggle", "kernels", "output"]:
+            return "downloaded nothing"
+        if cmd[:3] == ["kaggle", "kernels", "push"]:
+            return "retried"
+        raise AssertionError(f"Неожиданная команда: {cmd}")
+
+    stale_res = AutopilotOrchestrator(
+        state_path=stale_state_path,
+        kernels_dir=kernels_dir,
+        kaggle_username="tester",
+        cli_runner=empty_output_cli,
+        dry_run=False,
+        work_download_dir=tmp_path / "dl_stale",
+    ).step()
+    assert stale_res.action == "retry"
+    assert stale_res.state.retry_count == 1
+    assert not (stale_dl / "session.json").exists()
+    assert not (stale_dl / "metrics.jsonl").exists()
+
+    # 2. Автоматическое списание elapsed_sec / 3600.0 из remaining_gpu_hours.
+    quota_state_path = tmp_path / "quota_state.json"
+    write_json_utf8_no_bom(
+        quota_state_path,
+        AutopilotState(
+            status="RUNNING",
+            active_slot="medaittt-train-a",
+            next_slot="medaittt-train-b",
+            remaining_gpu_hours=20.0,
+            last_loss=1.0,
+            expected_fingerprint="fp_ok",
+        ).to_dict(),
+    )
+
+    def elapsed_cli(cmd: list[str]) -> str:
+        if cmd[:3] == ["kaggle", "kernels", "status"]:
+            return 'tester/medaittt-train-a has status "complete"'
+        if cmd[:3] == ["kaggle", "kernels", "output"]:
+            out_dir = Path(cmd[cmd.index("-p") + 1])
+            write_json_utf8_no_bom(
+                out_dir / "session.json",
+                {
+                    "status": "time_budget_reached",
+                    "stage": 1,
+                    "global_step": 50,
+                    "total_steps": 500,
+                    "last_loss": 0.9,
+                    "elapsed_sec": 18000.0,
+                    "config_fingerprint": "fp_ok",
+                },
+            )
+            return "ok"
+        if cmd[:3] == ["kaggle", "kernels", "push"]:
+            return "pushed"
+        raise AssertionError(f"Неожиданная команда: {cmd}")
+
+    quota_res = AutopilotOrchestrator(
+        state_path=quota_state_path,
+        kernels_dir=kernels_dir,
+        kaggle_username="tester",
+        cli_runner=elapsed_cli,
+        dry_run=False,
+        work_download_dir=tmp_path / "dl_quota",
+    ).step()
+    assert quota_res.state.remaining_gpu_hours == pytest.approx(15.0)
+    assert quota_res.planned_hours == 10.75
+
+    # 3. action == "continue" перезапускает именно упавший active_slot (train-b), а не соседний train-a.
+    cont_state_path = tmp_path / "cont_state.json"
+    write_json_utf8_no_bom(
+        cont_state_path,
+        AutopilotState(
+            status="PAUSED_NEEDS_HUMAN",
+            active_slot="medaittt-train-b",
+            next_slot="medaittt-train-a",
+            remaining_gpu_hours=18.0,
+            issue_payload={"title": "paused", "ts_utc": "2026-12-28T00:00:00+00:00"},
+            issue_opened_for_ts="2026-12-28T00:00:00+00:00",
+        ).to_dict(),
+    )
+    pushed_slots: list[str] = []
+
+    def cont_cli(cmd: list[str]) -> str:
+        if cmd[:3] == ["kaggle", "kernels", "push"]:
+            pushed_slots.append(Path(cmd[-1]).name)
+            return "ok"
+        raise AssertionError(f"Неожиданная команда: {cmd}")
+
+    cont_res = AutopilotOrchestrator(
+        state_path=cont_state_path,
+        kernels_dir=kernels_dir,
+        kaggle_username="tester",
+        cli_runner=cont_cli,
+        dry_run=False,
+        work_download_dir=tmp_path / "dl_cont",
+    ).step(action="continue")
+    assert pushed_slots == ["medaittt-train-b"]
+    assert cont_res.state.status == "RUNNING"
+    assert cont_res.state.active_slot == "medaittt-train-b"
+    assert cont_res.state.next_slot == "medaittt-train-a"
+    assert cont_res.state.issue_opened_for_ts is None

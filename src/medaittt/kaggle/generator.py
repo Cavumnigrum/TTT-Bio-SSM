@@ -21,6 +21,14 @@ _TRAIN_B_SLUG: str = "medaittt-train-b"
 _EVAL_SLUG: str = "medaittt-eval"
 _INT_PATTERN: re.Pattern[str] = re.compile(r"^\d+$")
 _TABLE_BYTES_PATTERN: re.Pattern[str] = re.compile(r"(\d+)")
+_MAX_HOURS_LINE_PATTERN: re.Pattern[str] = re.compile(r"DEFAULT_MAX_HOURS\s*=\s*[0-9]+(?:\.[0-9]+)?")
+
+# Честная таблица лицензий Open Access датасетов для выходных шардов.
+SHARDING_JOB_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("medaittt-shard-tier0", "wearable_pretrain", "CC-BY-4.0"),
+    ("medaittt-shard-clinical", "cinc2019", "CC-BY-4.0"),
+    ("medaittt-shard-wearables", "stanford_covid", "CC-BY-4.0"),
+)
 
 
 def assert_no_utf8_bom(path: Path) -> None:
@@ -266,27 +274,54 @@ subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--no-deps', whee
 print('Installed:', wheels[-1])"""
 
 
-def _sharding_cell(job_name: str, dataset_slug: str, public_datasets: bool, dataset_id: str) -> str:
-    """Возвращает код ячейки CPU-шардинга Open Access датасета без расхода GPU-квоты."""
+def _sharding_cell(
+    job_name: str,
+    output_dataset_slug: str,
+    public_datasets: bool,
+    dataset_id: str,
+    dataset_license: str,
+    source_dataset_slug: str | None,
+) -> str:
+    """Возвращает код ячейки CPU-шардинга Open Access датасета с честной лицензией."""
     is_private = "False" if public_datasets else "True"
+    if source_dataset_slug is not None:
+        raw_mount = f"/kaggle/input/{source_dataset_slug.split('/')[-1]}"
+        source_check = (
+            f"raw_input_dir = Path({raw_mount!r})\n"
+            f"if not raw_input_dir.exists():\n"
+            f"    raise FileNotFoundError(f'Не найден примонтированный источник данных: {{raw_input_dir}}')"
+        )
+    else:
+        # Без source_dataset_slug пользователь должен примонтировать сырой Open Access датасет отдельно.
+        raw_mount = f"/kaggle/input/{dataset_id}-raw"
+        source_check = (
+            f"raw_input_dir = Path({raw_mount!r})\n"
+            f"if not raw_input_dir.exists():\n"
+            f"    raise FileNotFoundError(\n"
+            f"        'Сырой источник {dataset_id} не примонтирован в {raw_mount}. '\n"
+            f"        'Передайте source_dataset_slug в generate_cloud_sharding_kernels или '\n"
+            f"        'скачайте Open Access архив в /kaggle/working/{dataset_id}-raw.'\n"
+            f"    )"
+        )
     return f"""import json
 from pathlib import Path
 import subprocess
 import sys
 
+{source_check}
 out_root = Path('/kaggle/working/{job_name}')
 out_root.mkdir(parents=True, exist_ok=True)
 shard_dir = out_root / 'shard'
 subprocess.check_call([
     sys.executable, '-m', 'medaittt.cli', 'shard',
     '--dataset', '{dataset_id}',
-    '--input-dir', '/kaggle/input/{job_name}',
+    '--input-dir', str(raw_input_dir),
     '--out-dir', str(shard_dir),
 ])
 meta = {{
-    'title': '{dataset_slug}',
-    'id': '{dataset_slug}',
-    'licenses': [{{'name': 'CC0-1.0'}}],
+    'title': '{output_dataset_slug}',
+    'id': '{output_dataset_slug}',
+    'licenses': [{{'name': '{dataset_license}'}}],
     'isPrivate': {is_private},
 }}
 (out_root / 'dataset-metadata.json').write_text(
@@ -302,7 +337,7 @@ def _train_worker_cell(
     max_hours: float,
     is_init: bool,
 ) -> str:
-    """Возвращает код ячейки тренировочного GPU-воркера с автопоиском свежего чекпоинта."""
+    """Возвращает код ячейки GPU-воркера с ``DEFAULT_MAX_HOURS`` и флагами ``base_12m``."""
     shard_paths = [f"/kaggle/input/{slug.split('/')[-1]}" for slug in shard_dataset_slugs]
     resume_block = (
         "# Стартовый слот не переносит старый чекпоинт из другого ядра.\n"
@@ -325,6 +360,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+# Autopilot обновляет DEFAULT_MAX_HOURS прямо в ноутбуке перед push для fill-in сессий.
+DEFAULT_MAX_HOURS = {max_hours:.4f}
+
 work_dir = Path('/kaggle/working/train_state')
 work_dir.mkdir(parents=True, exist_ok=True)
 {resume_block}
@@ -335,12 +373,7 @@ if resume_src is not None:
             shutil.copy2(src, work_dir / fname)
     print('Resumed from:', resume_src)
 
-plan_candidates = list(Path('/kaggle/input').rglob('session_plan.json'))
-effective_hours = {max_hours:.4f}
-if plan_candidates:
-    plan_data = json.loads(plan_candidates[0].read_text(encoding='utf-8'))
-    effective_hours = float(plan_data.get('max_hours', effective_hours))
-
+effective_hours = DEFAULT_MAX_HOURS
 shard_args = []
 for raw_root in {shard_paths!r}:
     root_path = Path(raw_root)
@@ -357,11 +390,57 @@ cmd = [
     *shard_args,
     '--work-dir', str(work_dir),
     '--preset', 'base_12m',
+    '--batch-size', '4',
+    '--seq-len', '1024',
+    '--checkpoint-every', '100',
     '--max-hours', str(effective_hours),
     '--steps', '10000',
 ]
 print('Running slot {slot_slug}:', cmd)
 subprocess.check_call(cmd)"""
+
+
+def update_kernel_max_hours(kernel_dir: Path, max_hours: float) -> Path:
+    """Атомарно обновляет ``DEFAULT_MAX_HOURS`` внутри ``.ipynb`` запускаемого слота.
+
+    Гарантирует доставку расчётного бюджета ``fill-in`` сессии на Kaggle без зависимости
+    от внешнего файла в ``/kaggle/input``.
+
+    Args:
+        kernel_dir: Папка ядра с ``kernel-metadata.json`` и ``.ipynb``.
+        max_hours: Бюджет сессии в часах (строго положительное число).
+
+    Returns:
+        Путь к обновлённому файлу ноутбука.
+
+    Raises:
+        ValueError: Если ``max_hours <= 0`` или маркер ``DEFAULT_MAX_HOURS`` не найден.
+    """
+    if isinstance(max_hours, bool) or max_hours <= 0.0:
+        raise ValueError(f"Параметр max_hours должен быть > 0, получено: {max_hours!r}")
+    meta_path = Path(kernel_dir) / "kernel-metadata.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    nb_path = Path(kernel_dir) / str(meta["code_file"])
+    nb_data = json.loads(nb_path.read_text(encoding="utf-8"))
+
+    replacement = f"DEFAULT_MAX_HOURS = {float(max_hours):.4f}"
+    replaced = False
+    for cell in nb_data.get("cells", []):
+        source_lines = cell.get("source", [])
+        if not isinstance(source_lines, list):
+            continue
+        new_lines: list[str] = []
+        for line in source_lines:
+            updated, count = _MAX_HOURS_LINE_PATTERN.subn(replacement, str(line))
+            if count > 0:
+                replaced = True
+            new_lines.append(updated)
+        cell["source"] = new_lines
+    if not replaced:
+        raise ValueError(f"В ноутбуке {nb_path} не найден маркер DEFAULT_MAX_HOURS.")
+
+    write_json_utf8_no_bom(nb_path, nb_data)
+    return nb_path
 
 
 def _eval_worker_cell(shard_dataset_slugs: Sequence[str]) -> str:
@@ -474,39 +553,59 @@ class KagglePackageGenerator:
         self,
         out_dir: Path,
         public_datasets: bool = True,
+        *,
+        source_dataset_slugs: Mapping[str, str] | None = None,
+        license_overrides: Mapping[str, str] | None = None,
     ) -> list[Path]:
         """Создаёт CPU-ноутбуки облачного шардинга Open Access датасетов.
 
         Шардинг выполняется строго без GPU-квоты (``enable_gpu: False``) и с доступом
-        в интернет (``enable_internet: True``) для загрузки открытых источников.
+        в интернет (``enable_internet: True``). Выходной датасет получает отдельный
+        slug ``<user>/<job>-out`` и честную лицензию Open Access.
 
         Args:
             out_dir: Корневая директория для подпапок ноутбуков шардинга.
             public_datasets: Публиковать ли выходные шарды публично (обход квоты 100 ГБ).
+            source_dataset_slugs: Необязательная карта ``{dataset_id: "owner/raw-dataset"}``.
+            license_overrides: Необязательная карта ``{dataset_id: "license-name"}``.
 
         Returns:
             Список путей к сгенерированным директориям ядер.
         """
-        jobs: tuple[tuple[str, str], ...] = (
-            ("medaittt-shard-tier0", "wearable_pretrain"),
-            ("medaittt-shard-clinical", "cinc2019"),
-            ("medaittt-shard-wearables", "stanford_covid"),
-        )
         root = Path(out_dir)
         created_dirs: list[Path] = []
-        for slug, dataset_id in jobs:
+        src_map = {} if source_dataset_slugs is None else source_dataset_slugs
+        lic_map = {} if license_overrides is None else license_overrides
+        for slug, dataset_id, default_license in SHARDING_JOB_SPECS:
             job_dir = root / slug
             job_dir.mkdir(parents=True, exist_ok=True)
+            source_slug = src_map.get(dataset_id)
+            kernel_id = self._kernel_id(slug)
+            if source_slug is not None and source_slug == kernel_id:
+                raise ValueError(f"Источник данных не может совпадать с id ядра: {source_slug}")
+            output_dataset_slug = self._kernel_id(f"{slug}-out")
+            dataset_license = lic_map.get(dataset_id, default_license)
+
             notebook = _build_notebook_dict(
                 [
                     _install_wheel_cell(_CODE_DATASET_SLUG),
-                    _sharding_cell(slug, self._kernel_id(slug), public_datasets, dataset_id),
+                    _sharding_cell(
+                        slug,
+                        output_dataset_slug,
+                        public_datasets,
+                        dataset_id,
+                        dataset_license,
+                        source_slug,
+                    ),
                 ]
             )
             nb_name = f"{slug}.ipynb"
             write_json_utf8_no_bom(job_dir / nb_name, notebook)
+            dataset_sources = [self.code_dataset_slug]
+            if source_slug is not None:
+                dataset_sources.append(source_slug)
             metadata: dict[str, Any] = {
-                "id": self._kernel_id(slug),
+                "id": kernel_id,
                 "title": slug,
                 "code_file": nb_name,
                 "language": "python",
@@ -515,7 +614,7 @@ class KagglePackageGenerator:
                 "enable_gpu": False,
                 "enable_tpu": False,
                 "enable_internet": True,
-                "dataset_sources": [self.code_dataset_slug],
+                "dataset_sources": dataset_sources,
                 "competition_sources": [],
                 "kernel_sources": [],
             }

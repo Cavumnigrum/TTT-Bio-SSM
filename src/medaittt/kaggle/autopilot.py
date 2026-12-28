@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from medaittt.kaggle.generator import write_json_utf8_no_bom
+from medaittt.kaggle.generator import update_kernel_max_hours, write_json_utf8_no_bom
 
 FILE_PATTERN_LIGHTWEIGHT: str = r"(session\.json|metrics\.jsonl)$"
 _SLOT_A: str = "medaittt-train-a"
@@ -98,6 +98,8 @@ class AutopilotState:
     retry_count: int = 0
     last_session_hours: float = 0.0
     issue_payload: dict[str, Any] | None = None
+    issue_opened_for_ts: str | None = None
+    last_decision: str = ""
     history: list[dict[str, Any]] = field(default_factory=list)
     updated_at_utc: str = ""
 
@@ -116,6 +118,8 @@ class AutopilotState:
             "retry_count": int(self.retry_count),
             "last_session_hours": float(self.last_session_hours),
             "issue_payload": self.issue_payload,
+            "issue_opened_for_ts": self.issue_opened_for_ts,
+            "last_decision": self.last_decision,
             "history": list(self.history),
             "updated_at_utc": self.updated_at_utc,
         }
@@ -127,6 +131,7 @@ class AutopilotState:
         parsed_loss = None if raw_loss is None else float(raw_loss)
         raw_fp = raw.get("expected_fingerprint")
         raw_issue = raw.get("issue_payload")
+        raw_issue_ts = raw.get("issue_opened_for_ts")
         raw_history = raw.get("history")
         return cls(
             status=str(raw.get("status", "IDLE")),
@@ -141,6 +146,8 @@ class AutopilotState:
             retry_count=int(raw.get("retry_count", 0)),
             last_session_hours=float(raw.get("last_session_hours", 0.0)),
             issue_payload=dict(raw_issue) if isinstance(raw_issue, Mapping) else None,
+            issue_opened_for_ts=None if raw_issue_ts is None else str(raw_issue_ts),
+            last_decision=str(raw.get("last_decision", "")),
             history=[dict(item) for item in raw_history] if isinstance(raw_history, list) else [],
             updated_at_utc=str(raw.get("updated_at_utc", "")),
         )
@@ -155,6 +162,7 @@ class AutopilotStepResult:
     planned_hours: float | None
     planned_commands: list[list[str]]
     message: str
+    should_open_issue: bool = False
 
 
 def _parse_kernel_status(raw_output: str) -> str:
@@ -275,7 +283,18 @@ def _build_issue_payload(
         "labels": ["autopilot", "needs-human"],
         "reason": reason,
         "slot": slot,
+        "ts_utc": _utc_now_iso(),
     }
+
+
+def _should_open_issue(state: AutopilotState) -> bool:
+    """Определяет, нужно ли открыть новый GitHub Issue для текущей паузы."""
+    if state.status != "PAUSED_NEEDS_HUMAN" or state.issue_payload is None:
+        return False
+    issue_ts = state.issue_payload.get("ts_utc")
+    if issue_ts is None:
+        return state.issue_opened_for_ts is None
+    return state.issue_opened_for_ts != str(issue_ts)
 
 
 class AutopilotOrchestrator:
@@ -348,17 +367,50 @@ class AutopilotOrchestrator:
         hours: float,
         planned_commands: list[list[str]],
     ) -> None:
-        """Планирует или исполняет запуск указанного слота Kaggle Kernel."""
+        """Обновляет ``DEFAULT_MAX_HOURS`` в ``.ipynb`` слота, пишет план и пушит на Kaggle."""
         slot_dir = self.kernels_dir / slot
         push_cmd = ["kaggle", "kernels", "push", "-p", str(slot_dir)]
         planned_commands.append(push_cmd)
+        # Сохраняем session_plan.json рядом с state.json для аудита в обоих режимах.
+        write_json_utf8_no_bom(
+            self.state_path.parent / "session_plan.json",
+            {
+                "slot": slot,
+                "max_hours": float(hours),
+                "dry_run": self.dry_run,
+                "updated_at_utc": _utc_now_iso(),
+            },
+        )
         if not self.dry_run:
-            # Записываем точный бюджет текущей сессии рядом с состоянием без правки .ipynb.
-            write_json_utf8_no_bom(
-                self.state_path.parent / "session_plan.json",
-                {"slot": slot, "max_hours": float(hours), "updated_at_utc": _utc_now_iso()},
-            )
+            if (slot_dir / "kernel-metadata.json").is_file():
+                update_kernel_max_hours(slot_dir, hours)
             self.cli_runner(push_cmd)
+
+    def _pause_with_issue(
+        self,
+        state: AutopilotState,
+        reason: str,
+        detail: str,
+        session: Mapping[str, Any] | None,
+        planned_commands: list[list[str]],
+    ) -> AutopilotStepResult:
+        """Переводит состояние в ``PAUSED_NEEDS_HUMAN`` и формирует разовый payload для Issue."""
+        state.status = "PAUSED_NEEDS_HUMAN"
+        state.issue_payload = _build_issue_payload(state.active_slot, reason, detail, session)
+        state.last_decision = f"pause:{reason}"
+        open_flag = _should_open_issue(state)
+        if open_flag:
+            state.issue_opened_for_ts = str(state.issue_payload["ts_utc"])
+        self._record_event(state, reason, detail)
+        self.save_state(state)
+        return AutopilotStepResult(
+            action="pause",
+            state=state,
+            planned_hours=None,
+            planned_commands=planned_commands,
+            message=detail,
+            should_open_issue=open_flag,
+        )
 
     def _handle_failure(
         self,
@@ -368,10 +420,22 @@ class AutopilotOrchestrator:
     ) -> AutopilotStepResult:
         """Делает однократный ретрай транзиентного сбоя, затем ставит цикл на паузу."""
         if state.retry_count < 1:
-            state.retry_count += 1
             hours = state.last_session_hours or self.quota_policy.target_session_hours
             self._push_slot(state.active_slot, hours, planned_commands)
+            if self.dry_run:
+                state.last_decision = f"dry_run_retry:{state.active_slot}:{hours:.4f}"
+                self._record_event(state, "dry_run_retry", detail)
+                self.save_state(state)
+                return AutopilotStepResult(
+                    action="dry_run_retry",
+                    state=state,
+                    planned_hours=hours,
+                    planned_commands=planned_commands,
+                    message=f"План однократного ретрая {state.active_slot} (dry_run): {detail}",
+                )
+            state.retry_count += 1
             state.status = "RUNNING"
+            state.last_decision = f"retry:{state.active_slot}:{hours:.4f}"
             self._record_event(state, "transient_retry", detail)
             self.save_state(state)
             return AutopilotStepResult(
@@ -382,18 +446,12 @@ class AutopilotOrchestrator:
                 message=f"Однократный ретрай слота {state.active_slot}: {detail}",
             )
 
-        state.status = "PAUSED_NEEDS_HUMAN"
-        state.issue_payload = _build_issue_payload(
-            state.active_slot, "transient_error_exhausted", detail, None
-        )
-        self._record_event(state, "paused_transient_exhausted", detail)
-        self.save_state(state)
-        return AutopilotStepResult(
-            action="pause",
-            state=state,
-            planned_hours=None,
-            planned_commands=planned_commands,
-            message=f"Лимит ретраев исчерпан на {state.active_slot}: {detail}",
+        return self._pause_with_issue(
+            state,
+            "transient_error_exhausted",
+            f"Лимит ретраев исчерпан на {state.active_slot}: {detail}",
+            None,
+            planned_commands,
         )
 
     def _launch_next_slot(
@@ -402,10 +460,11 @@ class AutopilotOrchestrator:
         slot: str,
         planned_commands: list[list[str]],
     ) -> AutopilotStepResult:
-        """Проверяет квоту и запускает следующий слот или ожидает сброса квоты."""
+        """Проверяет квоту и запускает следующий слот либо планирует его в ``dry_run``."""
         hours = self.quota_policy.plan_session_hours(state.remaining_gpu_hours)
         if hours is None:
             state.status = "WAITING_QUOTA"
+            state.last_decision = f"waiting_quota:{state.remaining_gpu_hours:.2f}"
             self._record_event(
                 state,
                 "waiting_quota",
@@ -421,28 +480,48 @@ class AutopilotOrchestrator:
             )
 
         self._push_slot(slot, hours, planned_commands)
+        if self.dry_run:
+            # В dry_run не переключаем active_slot/next_slot и не переводим цикл в RUNNING.
+            state.last_decision = f"dry_run_push:{slot}:{hours:.4f}"
+            self._record_event(state, "dry_run_push", f"slot={slot}, hours={hours:.2f}")
+            self.save_state(state)
+            return AutopilotStepResult(
+                action="dry_run_push",
+                state=state,
+                planned_hours=hours,
+                planned_commands=planned_commands,
+                message=f"Запланирован слот {slot} на {hours:.2f} ч (dry_run=True).",
+            )
+
         state.status = "RUNNING"
         state.active_slot = slot
         state.next_slot = _opposite_slot(slot)
         state.last_session_hours = hours
-        self._record_event(state, "push_slot", f"slot={slot}, hours={hours:.2f}, dry_run={self.dry_run}")
+        state.last_decision = f"push:{slot}:{hours:.4f}"
+        self._record_event(state, "push_slot", f"slot={slot}, hours={hours:.2f}")
         self.save_state(state)
         return AutopilotStepResult(
-            action="dry_run_push" if self.dry_run else "push",
+            action="push",
             state=state,
             planned_hours=hours,
             planned_commands=planned_commands,
-            message=f"Запланирован слот {slot} на {hours:.2f} ч (dry_run={self.dry_run}).",
+            message=f"Запущен слот {slot} на {hours:.2f} ч.",
         )
 
     def _process_completed_slot(
         self,
         state: AutopilotState,
         planned_commands: list[list[str]],
+        *,
+        explicit_remaining_hours: bool,
     ) -> AutopilotStepResult:
-        """Скачивает лёгкие логи, проверяет аномалии и планирует переход Ping-Pong."""
+        """Очищает кэш, скачивает лёгкие логи, списывает квоту и проверяет аномалии."""
         dl_dir = self.work_download_dir / state.active_slot
         dl_dir.mkdir(parents=True, exist_ok=True)
+        # Удаляем старые артефакты перед скачиванием, чтобы сбой не подсунул прошлый успех.
+        (dl_dir / "session.json").unlink(missing_ok=True)
+        (dl_dir / "metrics.jsonl").unlink(missing_ok=True)
+
         out_cmd = [
             "kaggle",
             "kernels",
@@ -460,6 +539,14 @@ class AutopilotOrchestrator:
             return self._handle_failure(state, "В выходе Kaggle отсутствует session.json", planned_commands)
 
         session: Mapping[str, Any] = json.loads(session_path.read_text(encoding="utf-8"))
+        if not explicit_remaining_hours and session.get("elapsed_sec") is not None:
+            try:
+                elapsed_sec = float(session["elapsed_sec"])
+            except (TypeError, ValueError):
+                elapsed_sec = 0.0
+            if math.isfinite(elapsed_sec) and elapsed_sec > 0.0:
+                state.remaining_gpu_hours = max(0.0, state.remaining_gpu_hours - (elapsed_sec / 3600.0))
+
         metrics_losses, metrics_nonfinite = _load_metrics_losses(dl_dir / "metrics.jsonl")
         anomaly = _detect_anomaly(
             session=session,
@@ -471,17 +558,7 @@ class AutopilotOrchestrator:
         )
         if anomaly is not None:
             reason, detail = anomaly
-            state.status = "PAUSED_NEEDS_HUMAN"
-            state.issue_payload = _build_issue_payload(state.active_slot, reason, detail, session)
-            self._record_event(state, reason, detail)
-            self.save_state(state)
-            return AutopilotStepResult(
-                action="pause",
-                state=state,
-                planned_hours=None,
-                planned_commands=planned_commands,
-                message=detail,
-            )
+            return self._pause_with_issue(state, reason, detail, session, planned_commands)
 
         state.retry_count = 0
         state.global_step = int(session.get("global_step", state.global_step))
@@ -494,6 +571,7 @@ class AutopilotOrchestrator:
 
         if str(session.get("status", "")).lower() == "completed":
             state.status = "COMPLETED"
+            state.last_decision = "completed"
             self._record_event(state, "completed", f"global_step={state.global_step}")
             self.save_state(state)
             return AutopilotStepResult(
@@ -511,40 +589,50 @@ class AutopilotOrchestrator:
         self,
         action: str = "step",
         remaining_gpu_hours: float | None = None,
+        slot_override: str | None = None,
     ) -> AutopilotStepResult:
         """Выполняет один такт конечного автомата автопилота.
 
         Args:
             action: Команда ``step``, ``continue``, ``pause`` или ``deploy-code``.
             remaining_gpu_hours: Опциональный актуальный остаток недельной GPU-квоты.
+            slot_override: Явный выбор слота при ручном продолжении ``action="continue"``.
 
         Returns:
             Структура ``AutopilotStepResult`` с новым состоянием и запланированными командами.
         """
         state = self.load_state()
-        if remaining_gpu_hours is not None:
+        explicit_remaining = remaining_gpu_hours is not None
+        if explicit_remaining and remaining_gpu_hours is not None:
             state.remaining_gpu_hours = float(remaining_gpu_hours)
         planned: list[list[str]] = []
 
         if action == "pause":
-            state.status = "PAUSED_NEEDS_HUMAN"
-            state.issue_payload = _build_issue_payload(
-                state.active_slot, "manual_pause", "Ручная остановка через workflow_dispatch.", None
+            return self._pause_with_issue(
+                state,
+                "manual_pause",
+                "Ручная остановка через workflow_dispatch.",
+                None,
+                planned,
             )
-            self._record_event(state, "manual_pause", "paused by user")
-            self.save_state(state)
-            return AutopilotStepResult("pause", state, None, planned, "Цикл поставлен на ручную паузу.")
 
         if action == "deploy-code":
+            state.last_decision = "deploy_code_requested"
             self._record_event(state, "deploy_code_requested", "Ожидается обновление wheel-пакета.")
             self.save_state(state)
             return AutopilotStepResult("deploy-code", state, None, planned, "Запрошен деплой wheel-пакета.")
 
         if action == "continue":
+            # При снятии паузы перезапускаем упавший active_slot (или slot_override),
+            # чтобы не перепрыгнуть на устаревший чекпоинт соседнего слота.
+            resume_slot = slot_override or state.active_slot or _SLOT_A
+            state.next_slot = resume_slot
             state.status = "IDLE"
             state.retry_count = 0
             state.issue_payload = None
-            self._record_event(state, "manual_continue", "Сброс паузы пользователем.")
+            state.issue_opened_for_ts = None
+            state.last_decision = f"continue:{resume_slot}"
+            self._record_event(state, "manual_continue", f"Продолжение со слота {resume_slot}.")
             self.save_state(state)
         elif action != "step":
             raise ValueError(f"Неизвестное действие автопилота: {action!r}")
@@ -569,7 +657,11 @@ class AutopilotOrchestrator:
             return self._handle_failure(state, f"Статус Kaggle Kernel: {kernel_status}", planned)
         if kernel_status == "complete":
             try:
-                return self._process_completed_slot(state, planned)
+                return self._process_completed_slot(
+                    state,
+                    planned,
+                    explicit_remaining_hours=explicit_remaining,
+                )
             except (OSError, RuntimeError, subprocess.CalledProcessError, json.JSONDecodeError) as exc:
                 return self._handle_failure(state, str(exc), planned)
 
