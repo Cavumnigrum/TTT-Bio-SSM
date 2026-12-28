@@ -285,10 +285,10 @@ def test_engram_rank_sizer_caps_and_monotonic_selection() -> None:
     cal_short = _make_synthetic_batch(batch_size=1, seq_len=6, seed=102, batched=True)
     assert sizer.estimate_delta_i_bits(model, cal_short, fisher, lr_cal=0.05) == 0.0
 
-    # Информативное окно с ненулевой калибровкой возвращает конечное неотрицательное число.
+    # Информативное окно с ненулевой калибровкой возвращает строго положительный выигрыш в битах.
     cal_long = _make_synthetic_batch(batch_size=1, seq_len=48, seed=103, shift_scale=3.0, batched=True)
     bits_pos = sizer.estimate_delta_i_bits(model, cal_long, fisher, lr_cal=0.1)
-    assert math.isfinite(bits_pos) and bits_pos >= 0.0
+    assert math.isfinite(bits_pos) and bits_pos > 0.0
 
     # Проверка, что переданные fisher_diags не были мутированы.
     assert float(fisher[0].U1.min().item()) == 1.0
@@ -500,25 +500,19 @@ def test_csd_ledoit_wolf_and_daily_dt_scale() -> None:
     assert math.isfinite(m_small.variance_v)
     assert math.isclose(m_small.variance_v, math.log(expected_lam_max), rel_tol=1e-9, abs_tol=1e-9)
 
-    # Суточный режим chronic_daily (dt = 86400 с): различает быструю и медленную релаксацию.
-    dt_day = 86400.0
-    u_fast = _simulate_ou(kappa=1.0 / (0.8 * dt_day), n_steps=400, dt=dt_day, sigma=1e-2, seed=901)
-    u_slow = _simulate_ou(kappa=1.0 / (10.0 * dt_day), n_steps=400, dt=dt_day, sigma=1e-2, seed=902)
-    m_fast = compute_csd_window_metrics(
-        residuals=u_fast[:, None],
-        dt_sec=np.full(400, dt_day, dtype=np.float64),
-        ftle=-1e-5,
-        min_alphas=np.full(4, 1e-5, dtype=np.float64),
-        dt_nominal_sec=dt_day,
-    )
-    m_slow = compute_csd_window_metrics(
-        residuals=u_slow[:, None],
-        dt_sec=np.full(400, dt_day, dtype=np.float64),
-        ftle=-1e-6,
-        min_alphas=np.full(4, 1e-6, dtype=np.float64),
-        dt_nominal_sec=dt_day,
-    )
-    assert m_slow.autocorr_a > m_fast.autocorr_a + 0.5
+    # Точное восстановление autocorr_a на CinC 2019 (dt = 3600, tau = 12 ч) и chronic_daily (dt = 86400, tau = 10 сут).
+    for dt_val, tau_mult, seed in ((3600.0, 12.0, 911), (86400.0, 10.0, 912)):
+        kappa_true = 1.0 / (tau_mult * dt_val)
+        u_series = _simulate_ou(kappa=kappa_true, n_steps=1500, dt=dt_val, sigma=1e-2, seed=seed)
+        metrics = compute_csd_window_metrics(
+            residuals=u_series[:, None],
+            dt_sec=np.full(1500, dt_val, dtype=np.float64),
+            ftle=-kappa_true,
+            min_alphas=np.full(4, kappa_true, dtype=np.float64),
+            dt_nominal_sec=dt_val,
+        )
+        expected_a = math.atanh(min(0.995, math.exp(-kappa_true * dt_val)))
+        assert math.isclose(metrics.autocorr_a, expected_a, abs_tol=0.15)
 
 
 def test_csd_flat_sensor_zero_mad_and_huge_dt_gap() -> None:
@@ -584,6 +578,82 @@ def test_csd_flat_sensor_zero_mad_and_huge_dt_gap() -> None:
         trend_len=8,
     )
     assert isinstance(csd_shift, float) and math.isfinite(csd_shift) and csd_shift > 0.0
+
+
+def test_csd_white_noise_with_huge_dt_gap_not_stuck_high() -> None:
+    """Проверяет, что белый шум с разрывом dt = 172800 при dt_0 = 300 не даёт ложный autocorr_a."""
+    rng = np.random.default_rng(123)
+    # Одиночный огромный разрыв на фоне регулярного шага 300 с.
+    r_one_gap = rng.normal(0.0, 0.3, size=(40, 4)).astype(np.float64)
+    dt_one_gap = np.full(40, 300.0, dtype=np.float64)
+    dt_one_gap[20] = 172800.0
+    m_one_gap = compute_csd_window_metrics(
+        residuals=r_one_gap,
+        dt_sec=dt_one_gap,
+        ftle=-0.01,
+        min_alphas=np.full(4, 1e-3, dtype=np.float64),
+        dt_nominal_sec=300.0,
+    )
+    assert math.isfinite(m_one_gap.autocorr_a) and m_one_gap.autocorr_a < 0.5
+
+    # Длинное окно белого шума со сплошными разрывами dt = 172800 с при dt_nominal_sec = 300 с.
+    r_all_gap = rng.normal(0.0, 0.3, size=(200, 4)).astype(np.float64)
+    m_all_gap = compute_csd_window_metrics(
+        residuals=r_all_gap,
+        dt_sec=np.full(200, 172800.0, dtype=np.float64),
+        ftle=-0.01,
+        min_alphas=np.full(4, 1e-3, dtype=np.float64),
+        dt_nominal_sec=300.0,
+    )
+    assert math.isfinite(m_all_gap.autocorr_a) and m_all_gap.autocorr_a < 0.5
+
+
+def test_compose_robust_csd_index_kendall_directions() -> None:
+    """Проверяет множители Кендалла при z_last > 0: константа (0.5) и убывание (0.0)."""
+    cal_med = np.zeros(5, dtype=np.float64)
+    cal_mads = np.full(5, 1.0 / 1.4826, dtype=np.float64)
+    weights = np.array([1.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+
+    # Константный положительный хвост (z_last = 2.0, tau = 0.0 -> множитель 0.5 -> индекс 1.0).
+    const_hist = [CSDWindowMetrics(2.0, 0.0, 0.0, 0.0, 0.0) for _ in range(6)]
+    score_const = compose_robust_csd_index(const_hist, cal_med, cal_mads, trend_len=6, weights=weights)
+    assert math.isclose(score_const, 1.0, rel_tol=1e-9, abs_tol=1e-9)
+
+    # Убывающий положительный хвост (z_last = 2.0, tau < 0 -> множитель 0.0 -> вклад 0.0).
+    down_hist = [CSDWindowMetrics(val, 0.0, 0.0, 0.0, 0.0) for val in (7.0, 6.0, 5.0, 4.0, 3.0, 2.0)]
+    score_down = compose_robust_csd_index(down_hist, cal_med, cal_mads, trend_len=6, weights=weights)
+    assert score_down == 0.0
+
+
+def test_nonfinite_nll_not_masked_as_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Проверяет явную обработку NaN/Inf NLL в FLR (максимальный конечный штраф) и Engram (0.0)."""
+    import medaittt.monitor.engram as engram_mod
+
+    torch.manual_seed(31)
+    model = MedAITTTModel(ModelConfig.tiny())
+    _install_test_svd_basis(model)
+    fisher = _make_uniform_fisher(model, value=1.0)
+    sizer = EngramRankSizer(kappa_bits_table={1: 1.0, 2: 1.0, 4: 1.0, 8: 1.0, 16: 1.0}, n_params_per_rank=384)
+    batch = _make_synthetic_batch(batch_size=1, seq_len=16, seed=401, shift_scale=1.0)
+    states = model.init_fast_states()
+
+    for bad_val in (float("nan"), float("inf")):
+        def _bad_nll(
+            z_pred_mean: Tensor,
+            z_pred_logvar: Tensor,
+            z_target_sg: Tensor,
+            mask: Tensor | None = None,
+            _val: float = bad_val,
+        ) -> Tensor:
+            return torch.tensor(_val, dtype=torch.float32, device=z_pred_mean.device)
+
+        monkeypatch.setattr(engram_mod, "gaussian_jepa_nll", _bad_nll)
+        assert sizer.estimate_delta_i_bits(model, batch, fisher, lr_cal=0.1) == 0.0
+
+        flr_metrics = compute_forgetting_to_learning_ratio(model, states, batch, batch)
+        assert flr_metrics["bits_learned_per_step"] == 0.0
+        assert flr_metrics["bits_forgotten_per_step"] == engram_mod._FLR_MAX_FINITE
+        assert flr_metrics["flr"] == engram_mod._FLR_MAX_FINITE
 
 
 def test_monitor_modules_have_no_leakage_references() -> None:

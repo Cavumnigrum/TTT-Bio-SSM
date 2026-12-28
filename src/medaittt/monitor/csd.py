@@ -239,17 +239,33 @@ def _estimate_ou_autocorr(u_proj: np.ndarray, dt_arr: np.ndarray, dt_nominal_sec
     if pos_dts.size == 0:
         return 0.0
 
-    # Сужение верхней границы исключает плоское плато exp(-kappa * dt) == 0 на суточных шкалах.
+    # Учитываем и dt_med, и dt_nominal_sec, чтобы огромный разрыв не сжимал upper на белом шуме.
     dt_med = float(np.median(pos_dts))
-    upper = min(_KAPPA_MAX, max(1e-6, 20.0 / dt_med))
+    upper = min(_KAPPA_MAX, max(1e-6, 20.0 / dt_med, 20.0 / dt_nominal_sec))
 
-    def _objective(kappa: float) -> float:
+    def _objective(log_kappa: float) -> float:
+        kappa = math.exp(log_kappa)
         exponent = np.clip(-kappa * dt_step, _EXP_MIN_ARG, 0.0)
         diff = u_curr - np.exp(exponent) * u_prev
         return float(np.dot(diff, diff))
 
-    res = minimize_scalar(_objective, bounds=(_KAPPA_MIN, upper), method="bounded")
-    kappa_hat = _safe_float(float(res.x), upper) if res.success else upper
+    # Логарифмическая переменная выравнивает относительную точность от секунд до суток.
+    log_upper = math.log(upper)
+    res = minimize_scalar(
+        _objective,
+        bounds=(math.log(_KAPPA_MIN), log_upper),
+        method="bounded",
+        options={"xatol": 1e-4},
+    )
+    if res.success:
+        # На плоском плато (белый шум с огромными dt) предпочитаем правую границу upper -> rho ~= 0.
+        obj_upper = _objective(log_upper)
+        if obj_upper <= float(res.fun) + 1e-12 * max(1.0, obj_upper):
+            kappa_hat = upper
+        else:
+            kappa_hat = math.exp(_safe_float(float(res.x), log_upper))
+    else:
+        kappa_hat = upper
     rho = math.exp(max(-kappa_hat * dt_nominal_sec, _EXP_MIN_ARG))
     rho_clipped = float(np.clip(rho, 0.0, _RHO_CLIP_MAX))
     return _safe_float(math.atanh(rho_clipped), 0.0)

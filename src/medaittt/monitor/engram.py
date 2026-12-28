@@ -127,8 +127,7 @@ def _jepa_h1_nll_per_coord(
     )
     z_target = out.x_enc[:, horizon:].detach()
     loss = gaussian_jepa_nll(z_mean, z_logvar, z_target, pair_mask)
-    val = float(loss.item())
-    return val if math.isfinite(val) else 0.0
+    return float(loss.item())
 
 
 def _adapt_lora_on_mask(
@@ -318,6 +317,9 @@ class EngramRankSizer:
                     )
                     nll_base_f = _jepa_h1_nll_per_coord(model, batch_dev, out_base, hold_pair_mask)
                     nll_adapt_f = _jepa_h1_nll_per_coord(model, batch_dev, out_adapt, hold_pair_mask)
+                    # Взрыв NLL (NaN/Inf) означает отсутствие обобщающего выигрыша.
+                    if not math.isfinite(nll_base_f) or not math.isfinite(nll_adapt_f):
+                        return 0.0
                     sum_gain_nats += (nll_base_f - nll_adapt_f) * float(model.d_model) * float(n_hold_f)
                     n_hold_total += n_hold_f
         finally:
@@ -424,29 +426,35 @@ def compute_forgetting_to_learning_ratio(
 
             pat_base_out = model.forward_sequence(pat_dev, fast_states=base_states, modality_dropout_p=0.0)
             pat_adapt_out = model.forward_sequence(pat_dev, fast_states=adapted_dev, modality_dropout_p=0.0)
-            learned_raw = (
-                _jepa_h1_nll_per_coord(model, pat_dev, pat_base_out, pat_mask)
-                - _jepa_h1_nll_per_coord(model, pat_dev, pat_adapt_out, pat_mask)
-            ) * scale
+            nll_p_base = _jepa_h1_nll_per_coord(model, pat_dev, pat_base_out, pat_mask)
+            nll_p_adapt = _jepa_h1_nll_per_coord(model, pat_dev, pat_adapt_out, pat_mask)
 
             anc_base_out = model.forward_sequence(anc_dev, fast_states=base_states, modality_dropout_p=0.0)
             anc_adapt_out = model.forward_sequence(anc_dev, fast_states=adapted_dev, modality_dropout_p=0.0)
-            forgotten_raw = (
-                _jepa_h1_nll_per_coord(model, anc_dev, anc_adapt_out, anc_mask)
-                - _jepa_h1_nll_per_coord(model, anc_dev, anc_base_out, anc_mask)
-            ) * scale
+            nll_a_base = _jepa_h1_nll_per_coord(model, anc_dev, anc_base_out, anc_mask)
+            nll_a_adapt = _jepa_h1_nll_per_coord(model, anc_dev, anc_adapt_out, anc_mask)
     finally:
         model.train(was_training)
 
-    bits_learned = max(0.0, learned_raw) if math.isfinite(learned_raw) else 0.0
-    bits_forgotten = max(0.0, forgotten_raw) if math.isfinite(forgotten_raw) else 0.0
-
-    # Безопасное деление исключает NaN/Inf при почти нулевом приросте на пациенте.
-    if bits_learned <= _FLR_DENOM_FLOOR and bits_forgotten <= _FLR_DENOM_FLOOR:
-        flr = 0.0
+    if not math.isfinite(nll_p_base) or not math.isfinite(nll_p_adapt):
+        bits_learned = 0.0
     else:
-        raw_flr = bits_forgotten / max(bits_learned, _FLR_DENOM_FLOOR)
-        flr = float(raw_flr) if math.isfinite(raw_flr) else _FLR_MAX_FINITE
+        learned_raw = (nll_p_base - nll_p_adapt) * scale
+        bits_learned = max(0.0, learned_raw) if math.isfinite(learned_raw) else 0.0
+
+    # Взрыв NLL на якоре нельзя маскировать нулём: сигнализируем максимальным конечным FLR.
+    if not math.isfinite(nll_a_base) or not math.isfinite(nll_a_adapt):
+        bits_forgotten = _FLR_MAX_FINITE
+        flr = _FLR_MAX_FINITE
+    else:
+        forgotten_raw = (nll_a_adapt - nll_a_base) * scale
+        bits_forgotten = max(0.0, forgotten_raw) if math.isfinite(forgotten_raw) else _FLR_MAX_FINITE
+        # Безопасное деление исключает NaN/Inf при почти нулевом приросте на пациенте.
+        if bits_learned <= _FLR_DENOM_FLOOR and bits_forgotten <= _FLR_DENOM_FLOOR:
+            flr = 0.0
+        else:
+            raw_flr = bits_forgotten / max(bits_learned, _FLR_DENOM_FLOOR)
+            flr = float(raw_flr) if math.isfinite(raw_flr) else _FLR_MAX_FINITE
 
     return {
         "bits_learned_per_step": float(bits_learned),
