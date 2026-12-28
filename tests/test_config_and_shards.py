@@ -422,3 +422,162 @@ def test_events_parquet_roundtrip_and_validation(tmp_path: Path) -> None:
     pq.write_table(pa.table({"subject_id": ["s0"]}), bad_path)
     with pytest.raises(ValueError):
         read_events_parquet(bad_path)
+
+
+def test_regime_preset_rejects_nan_inf_and_bad_types() -> None:
+    """Отклоняет NaN, inf, -inf, bool и строки в вещественных полях MonitorRegimePreset."""
+    base = REGIME_PRESETS["intraop_fast"]
+    bad_positive: list[object] = [float("nan"), float("inf"), float("-inf"), True, False, "30", 0.0, -5.0]
+    for field_name in ("dt_nominal_sec", "t_cal_sec", "window_sec", "stride_sec"):
+        for bad_val in bad_positive:
+            with pytest.raises(ValueError):
+                dataclasses.replace(base, **{field_name: bad_val})
+
+    bad_nonneg: list[object] = [float("nan"), float("inf"), float("-inf"), True, False, "0", -1.0]
+    for bad_val in bad_nonneg:
+        with pytest.raises(ValueError):
+            dataclasses.replace(base, skip_initial_sec=bad_val)
+
+
+def test_reader_rejects_corrupted_manifest_and_closes_mmap_on_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Проверяет отклонение битого манифеста и закрытие tokens.bin mmap при сбое инициализации."""
+    shard_dir = tmp_path / "corrupt_shard"
+    with TokenShardWriter(shard_dir, dataset_id="ds") as writer:
+        writer.append_subject("s0", _make_tokens(5, seed=7), waves=_make_waves(5, seed=70))
+        manifest_path = writer.finalize()
+
+    original_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    # 1. total_waves < 0
+    bad_neg_waves = json.loads(json.dumps(original_manifest))
+    bad_neg_waves["total_waves"] = -1
+    manifest_path.write_text(json.dumps(bad_neg_waves), encoding="utf-8")
+    with pytest.raises(ValueError):
+        TokenShardReader(shard_dir)
+
+    # 2. token_offset < 0
+    bad_neg_offset = json.loads(json.dumps(original_manifest))
+    bad_neg_offset["subjects"][0]["token_offset"] = -1
+    manifest_path.write_text(json.dumps(bad_neg_offset), encoding="utf-8")
+    with pytest.raises(ValueError):
+        TokenShardReader(shard_dir)
+
+    # 3. token_offset + n_tokens > total_tokens
+    bad_overflow = json.loads(json.dumps(original_manifest))
+    bad_overflow["subjects"][0]["token_offset"] = 2
+    bad_overflow["subjects"][0]["n_tokens"] = 5
+    manifest_path.write_text(json.dumps(bad_overflow), encoding="utf-8")
+    with pytest.raises(ValueError):
+        TokenShardReader(shard_dir)
+
+    # 4. n_tokens <= 0
+    bad_zero_len = json.loads(json.dumps(original_manifest))
+    bad_zero_len["subjects"][0]["n_tokens"] = 0
+    manifest_path.write_text(json.dumps(bad_zero_len), encoding="utf-8")
+    with pytest.raises(ValueError):
+        TokenShardReader(shard_dir)
+
+    # 5. Сбой при открытии waves.fp16.bin должен закрыть уже открытый tokens.bin mmap
+    manifest_path.write_text(json.dumps(original_manifest), encoding="utf-8")
+    close_calls = 0
+    orig_close = TokenShardReader.close
+
+    def _spy_close(self: TokenShardReader) -> None:
+        nonlocal close_calls
+        close_calls += 1
+        orig_close(self)
+
+    monkeypatch.setattr(TokenShardReader, "close", _spy_close)
+    (shard_dir / "waves.fp16.bin").unlink()
+    with pytest.raises(FileNotFoundError):
+        TokenShardReader(shard_dir)
+    assert close_calls >= 1
+    # На Windows удаление tokens.bin проходит только если mmap действительно закрыт.
+    (shard_dir / "tokens.bin").unlink()
+
+
+def test_shard_writer_validates_token_subfield_shapes_and_types(tmp_path: Path) -> None:
+    """Отклоняет структурированные массивы с неверной формой или скалярным типом субполей."""
+    bad_shape_dtype = np.dtype(
+        [
+            ("t_sec", "<f8"),
+            ("dt_sec", "<f4"),
+            ("x_num", "<f4", (1,)),
+            ("m_num", "<f4", (NUM_CHANNELS,)),
+            ("delta_num", "<f4", (NUM_CHANNELS,)),
+            ("sqi", "<f4"),
+            ("u_exo", "<f4", (EXO_DIM,)),
+            ("m_exo", "<f4", (EXO_MASK_DIM,)),
+            ("wave_offset", "<i8"),
+        ],
+        align=False,
+    )
+    bad_scalar_dtype = np.dtype(
+        [
+            ("t_sec", "<f8"),
+            ("dt_sec", "<f4"),
+            ("x_num", "<f8", (NUM_CHANNELS,)),
+            ("m_num", "<f4", (NUM_CHANNELS,)),
+            ("delta_num", "<f4", (NUM_CHANNELS,)),
+            ("sqi", "<f4"),
+            ("u_exo", "<f4", (EXO_DIM,)),
+            ("m_exo", "<f4", (EXO_MASK_DIM,)),
+            ("wave_offset", "<i8"),
+        ],
+        align=False,
+    )
+    bad_t_dtype = np.dtype(
+        [
+            ("t_sec", "<i8"),
+            ("dt_sec", "<f4"),
+            ("x_num", "<f4", (NUM_CHANNELS,)),
+            ("m_num", "<f4", (NUM_CHANNELS,)),
+            ("delta_num", "<f4", (NUM_CHANNELS,)),
+            ("sqi", "<f4"),
+            ("u_exo", "<f4", (EXO_DIM,)),
+            ("m_exo", "<f4", (EXO_MASK_DIM,)),
+            ("wave_offset", "<i8"),
+        ],
+        align=False,
+    )
+
+    for idx, dtype in enumerate((bad_shape_dtype, bad_scalar_dtype, bad_t_dtype)):
+        with TokenShardWriter(tmp_path / f"bad_dtype_{idx}", dataset_id="ds") as writer:
+            with pytest.raises(ValueError):
+                writer.append_subject("s0", np.zeros(3, dtype=dtype))
+
+
+def test_shard_writer_sparse_waves_without_wave_indices(tmp_path: Path) -> None:
+    """Проверяет строгий маппинг локальных wave_offset при wave_indices=None и k_waves < n_tokens."""
+    # Переставленные валидные локальные смещения: токен 1 -> waves[1], токен 3 -> waves[0]
+    shard_dir = tmp_path / "permuted_waves"
+    tokens = _make_tokens(5, seed=21)
+    tokens["wave_offset"] = np.array([-1, 1, -1, 0, -1], dtype=np.int64)
+    waves = _make_waves(2, seed=22)
+
+    with TokenShardWriter(shard_dir, dataset_id="ds") as writer:
+        writer.append_subject("s0", tokens, waves=waves)
+        writer.finalize()
+
+    with TokenShardReader(shard_dir) as reader:
+        batch = reader.read_window(0, start=0, length=5)
+        assert batch.m_wave.tolist() == [0.0, 1.0, 0.0, 1.0, 0.0]
+        np.testing.assert_allclose(batch.x_wave[1].numpy(), waves[1].astype(np.float32), rtol=0, atol=0)
+        np.testing.assert_allclose(batch.x_wave[3].numpy(), waves[0].astype(np.float32), rtol=0, atol=0)
+
+    # Неоднозначные и невалидные случаи должны отклоняться ValueError
+    invalid_offsets = [
+        np.array([-1, -1, -1, -1, -1], dtype=np.int64),
+        np.array([-1, 0, -1, 0, -1], dtype=np.int64),
+        np.array([-1, 0, -1, 2, -1], dtype=np.int64),
+        np.array([-1, 0, -1, -1, -1], dtype=np.int64),
+    ]
+    for idx, offsets in enumerate(invalid_offsets):
+        bad_tokens = _make_tokens(5, seed=30 + idx)
+        bad_tokens["wave_offset"] = offsets
+        with TokenShardWriter(tmp_path / f"bad_sparse_{idx}", dataset_id="ds") as writer:
+            with pytest.raises(ValueError):
+                writer.append_subject("s0", bad_tokens, waves=waves)

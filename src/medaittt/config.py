@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import asdict, dataclass
 
 
@@ -14,9 +15,29 @@ def _require_positive_int(name: str, value: int) -> None:
 
 
 def _require_positive_float(name: str, value: float) -> None:
-    """Проверяет, что вещественный параметр строго положителен."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0.0:
-        raise ValueError(f"Параметр {name} должен быть положительным числом, получено: {value!r}")
+    """Проверяет, что вещественный параметр является конечным и строго положительным."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value <= 0.0
+    ):
+        raise ValueError(
+            f"Параметр {name} должен быть конечным положительным числом, получено: {value!r}"
+        )
+
+
+def _require_nonneg_float(name: str, value: float) -> None:
+    """Проверяет, что вещественный параметр является конечным и неотрицательным."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0.0
+    ):
+        raise ValueError(
+            f"Параметр {name} должен быть конечным неотрицательным числом, получено: {value!r}"
+        )
 
 
 @dataclass(frozen=True)
@@ -135,10 +156,7 @@ class MonitorRegimePreset:
         if not self.name.strip():
             raise ValueError("Имя пресета режима не должно быть пустым.")
         _require_positive_float("dt_nominal_sec", self.dt_nominal_sec)
-        if isinstance(self.skip_initial_sec, bool) or self.skip_initial_sec < 0.0:
-            raise ValueError(
-                f"Параметр skip_initial_sec должен быть неотрицательным, получено: {self.skip_initial_sec!r}"
-            )
+        _require_nonneg_float("skip_initial_sec", self.skip_initial_sec)
         _require_positive_float("t_cal_sec", self.t_cal_sec)
         _require_positive_float("window_sec", self.window_sec)
         _require_positive_float("stride_sec", self.stride_sec)

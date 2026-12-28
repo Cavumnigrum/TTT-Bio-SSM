@@ -31,6 +31,33 @@ _TOKENS_NAME = "tokens.bin"
 _WAVES_NAME = "waves.fp16.bin"
 
 
+def _validate_tokens_dtype(dtype: np.dtype) -> None:
+    """Проверяет имена, формы и скалярные типы всех субполей на соответствие TOKEN_DTYPE."""
+    if (
+        dtype.names != TOKEN_DTYPE.names
+        or dtype.fields is None
+        or TOKEN_DTYPE.fields is None
+        or TOKEN_DTYPE.names is None
+    ):
+        raise ValueError("Ожидался одномерный структурированный массив со схемой TOKEN_DTYPE.")
+
+    for field_name in TOKEN_DTYPE.names:
+        actual_field = dtype.fields[field_name][0]
+        expected_field = TOKEN_DTYPE.fields[field_name][0]
+        if actual_field.shape != expected_field.shape:
+            raise ValueError(
+                f"Неверная форма субполя {field_name}: {actual_field.shape} != {expected_field.shape}."
+            )
+        actual_base = actual_field.subdtype[0] if actual_field.subdtype is not None else actual_field
+        expected_base = (
+            expected_field.subdtype[0] if expected_field.subdtype is not None else expected_field
+        )
+        if actual_base.newbyteorder("<") != expected_base:
+            raise ValueError(
+                f"Неверный тип субполя {field_name}: {actual_base} != {expected_base}."
+            )
+
+
 class TokenShardWriter:
     """Потоковый писатель бинарного шарда макро-токенов и опциональных волн.
 
@@ -142,14 +169,22 @@ class TokenShardWriter:
             return np.ascontiguousarray(waves_arr)
 
         present_mask = tokens_arr["wave_offset"] >= 0
-        if int(np.sum(present_mask)) != k_waves:
+        local_offsets = tokens_arr["wave_offset"][present_mask]
+        if len(local_offsets) == 0:
+            raise ValueError(
+                "Неоднозначное соответствие волн при k_waves < n_tokens: "
+                "укажите wave_indices или локальные смещения wave_offset в [0, k_waves)."
+            )
+        if len(local_offsets) != k_waves:
             raise ValueError(
                 f"Число волновых окон ({k_waves}) должно совпадать с n_tokens ({n_tokens}) "
-                f"или числом wave_offset >= 0 ({int(np.sum(present_mask))})."
+                f"или числом wave_offset >= 0 ({len(local_offsets)})."
             )
-        tokens_arr["wave_offset"][present_mask] = np.arange(
-            self._wave_count, self._wave_count + k_waves, dtype=np.int64
-        )
+        if np.any(local_offsets >= k_waves) or len(np.unique(local_offsets)) != k_waves:
+            raise ValueError(
+                f"Локальные смещения wave_offset должны быть уникальными и лежать в [0, {k_waves})."
+            )
+        tokens_arr["wave_offset"][present_mask] = self._wave_count + local_offsets
         return np.ascontiguousarray(waves_arr)
 
     def append_subject(
@@ -190,8 +225,9 @@ class TokenShardWriter:
             raise ValueError(f"Субъект уже записан в шард: {eff_dataset_id}:{subject_id}")
 
         raw_tokens = np.asarray(tokens)
-        if raw_tokens.ndim != 1 or raw_tokens.dtype.names != TOKEN_DTYPE.names:
+        if raw_tokens.ndim != 1:
             raise ValueError("Ожидался одномерный структурированный массив со схемой TOKEN_DTYPE.")
+        _validate_tokens_dtype(raw_tokens.dtype)
         n_tokens = int(raw_tokens.shape[0])
         if n_tokens <= 0:
             raise ValueError("Траектория субъекта должна содержать хотя бы один макро-токен.")
@@ -289,6 +325,8 @@ class TokenShardReader:
             FileNotFoundError: Если обязательные файлы шарда отсутствуют.
         """
         self._shard_dir = Path(shard_dir)
+        self._tokens_mmap: np.memmap | None = None
+        self._waves_mmap: np.memmap | None = None
         manifest_path = self._shard_dir / _MANIFEST_NAME
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
@@ -307,6 +345,8 @@ class TokenShardReader:
         self._total_waves = int(manifest["total_waves"])
         if self._total_tokens <= 0:
             raise ValueError("Шард не содержит токенов (total_tokens <= 0).")
+        if self._total_waves < 0:
+            raise ValueError(f"Некорректное число волн в манифесте (total_waves={self._total_waves}).")
 
         tokens_path = self._shard_dir / _TOKENS_NAME
         expected_tokens_bytes = self._total_tokens * TOKEN_DTYPE.itemsize
@@ -315,44 +355,56 @@ class TokenShardReader:
             raise ValueError(
                 f"Некорректный размер {_TOKENS_NAME}: {actual_tokens_bytes} != {expected_tokens_bytes}."
             )
-        self._tokens_mmap: np.memmap | None = np.memmap(
+        self._tokens_mmap = np.memmap(
             tokens_path,
             dtype=TOKEN_DTYPE,
             mode="r",
             shape=(self._total_tokens,),
         )
 
-        self._waves_mmap: np.memmap | None = None
-        if self._total_waves > 0:
-            waves_path = self._shard_dir / _WAVES_NAME
-            expected_waves_bytes = (
-                self._total_waves * WAVE_CHANNELS * WAVE_SAMPLES * WAVE_DTYPE.itemsize
-            )
-            actual_waves_bytes = waves_path.stat().st_size
-            if actual_waves_bytes != expected_waves_bytes:
-                self.close()
-                raise ValueError(
-                    f"Некорректный размер {_WAVES_NAME}: {actual_waves_bytes} != {expected_waves_bytes}."
+        # После открытия tokens.bin любые ошибки обязаны закрыть mmap во избежание утечки handle на Windows.
+        try:
+            if self._total_waves > 0:
+                waves_path = self._shard_dir / _WAVES_NAME
+                expected_waves_bytes = (
+                    self._total_waves * WAVE_CHANNELS * WAVE_SAMPLES * WAVE_DTYPE.itemsize
                 )
-            self._waves_mmap = np.memmap(
-                waves_path,
-                dtype=WAVE_DTYPE,
-                mode="r",
-                shape=(self._total_waves, WAVE_CHANNELS, WAVE_SAMPLES),
-            )
+                actual_waves_bytes = waves_path.stat().st_size
+                if actual_waves_bytes != expected_waves_bytes:
+                    raise ValueError(
+                        f"Некорректный размер {_WAVES_NAME}: {actual_waves_bytes} != {expected_waves_bytes}."
+                    )
+                self._waves_mmap = np.memmap(
+                    waves_path,
+                    dtype=WAVE_DTYPE,
+                    mode="r",
+                    shape=(self._total_waves, WAVE_CHANNELS, WAVE_SAMPLES),
+                )
 
-        self._subjects: list[SubjectEntry] = [
-            SubjectEntry(
-                subject_idx=int(item["subject_idx"]),
-                dataset_id=str(item["dataset_id"]),
-                subject_id=str(item["subject_id"]),
-                split=str(item["split"]),
-                token_offset=int(item["token_offset"]),
-                n_tokens=int(item["n_tokens"]),
-                has_waves=bool(item["has_waves"]),
-            )
-            for item in manifest["subjects"]
-        ]
+            self._subjects: list[SubjectEntry] = []
+            for item in manifest["subjects"]:
+                entry = SubjectEntry(
+                    subject_idx=int(item["subject_idx"]),
+                    dataset_id=str(item["dataset_id"]),
+                    subject_id=str(item["subject_id"]),
+                    split=str(item["split"]),
+                    token_offset=int(item["token_offset"]),
+                    n_tokens=int(item["n_tokens"]),
+                    has_waves=bool(item["has_waves"]),
+                )
+                if (
+                    entry.token_offset < 0
+                    or entry.n_tokens <= 0
+                    or entry.token_offset + entry.n_tokens > self._total_tokens
+                ):
+                    raise ValueError(
+                        f"Некорректные границы субъекта {entry.subject_id}: "
+                        f"offset={entry.token_offset}, n_tokens={entry.n_tokens}, total={self._total_tokens}."
+                    )
+                self._subjects.append(entry)
+        except Exception:
+            self.close()
+            raise
 
     def __enter__(self) -> TokenShardReader:
         """Возвращает читатель для использования в контекстном менеджере."""
