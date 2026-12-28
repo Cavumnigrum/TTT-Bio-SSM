@@ -131,12 +131,12 @@ def test_scan_equals_step_irregular_dt_and_missing_obs() -> None:
 
 
 def test_zoh_taylor_continuity_and_gradients() -> None:
-    """Проверяет гладкость перехода к ряду Тейлора около порога 1e-4 и конечность градиентов."""
-    angles = torch.tensor([0.0, 0.4, 1.1, math.pi / 2.0, -0.7], dtype=torch.float32)
-    dt_vals = torch.tensor([1.0, 1.0, 2.5, 0.5, 1.0], dtype=torch.float32)
-    # Пары (alpha, omega) строго по обе стороны порога dt * sqrt(alpha^2 + omega^2) = 1e-4.
-    radii_left = 0.99e-4 / dt_vals
-    radii_right = 1.01e-4 / dt_vals
+    """Проверяет гладкость перехода к ряду Тейлора 4-го порядка около порога 1e-2."""
+    angles = torch.tensor([0.0, 0.4, math.pi / 4.0, 1.1, math.pi / 2.0, -0.7], dtype=torch.float32)
+    dt_vals = torch.tensor([1.0, 1.0, 30.0, 2.5, 0.5, 30.0], dtype=torch.float32)
+    # Пары (alpha, omega) строго по обе стороны порога dt * sqrt(alpha^2 + omega^2) = 1e-2.
+    radii_left = 0.99e-2 / dt_vals
+    radii_right = 1.01e-2 / dt_vals
 
     alpha_l = (radii_left * torch.cos(angles).abs()).requires_grad_(True)
     omega_l = (radii_left * torch.sin(angles)).requires_grad_(True)
@@ -150,7 +150,6 @@ def test_zoh_taylor_continuity_and_gradients() -> None:
     a_l, b_l, q_l = zoh_discretize_2x2(alpha_l, omega_l, dt_vals, b_unit, g_zero)
     a_r, b_r, q_r = zoh_discretize_2x2(alpha_r, omega_r, dt_vals, b_unit, g_zero)
 
-    # Сверяем обе ветки с аналитическим эталоном float64 (исключая наклон самой функции).
     def _exact_q_f64(alpha: torch.Tensor, omega: torch.Tensor, dt: torch.Tensor) -> torch.Tensor:
         lam = torch.complex(-alpha.detach().double(), omega.detach().double())
         q = (torch.exp(lam * dt.double()) - 1.0) / lam
@@ -159,28 +158,19 @@ def test_zoh_taylor_continuity_and_gradients() -> None:
     err_l = (q_l.detach() - _exact_q_f64(alpha_l, omega_l, dt_vals)).abs().max().item()
     err_r = (q_r.detach() - _exact_q_f64(alpha_r, omega_r, dt_vals)).abs().max().item()
     assert err_l < 1e-7, f"Ошибка Taylor-ветки превысила 1e-7: {err_l}"
-    assert err_r < 3e-7, f"Ошибка exact-ветки превысила 3e-7: {err_r}"
+    assert err_r < 1e-7, f"Ошибка exact-ветки превысила 1e-7: {err_r}"
 
-    # При dt = 0.01 наклон функции < 1e-8, поэтому прямой скачок |q_r - q_l| < 1e-7.
-    dt_small = torch.full_like(angles, 0.01)
-    _, _, q_sl = zoh_discretize_2x2(
-        (0.99e-4 / dt_small) * torch.cos(angles).abs(),
-        (0.99e-4 / dt_small) * torch.sin(angles),
-        dt_small,
-        b_unit,
-        g_zero,
-    )
-    _, _, q_sr = zoh_discretize_2x2(
-        (1.01e-4 / dt_small) * torch.cos(angles).abs(),
-        (1.01e-4 / dt_small) * torch.sin(angles),
-        dt_small,
-        b_unit,
-        g_zero,
-    )
-    jump_q = (q_sr - q_sl).abs().max().item()
-    assert jump_q < 1e-7, f"Скачок B_bar на пороге Тейлора превысил 1e-7: {jump_q}"
-    assert (a_r - a_l).abs().max().item() < 1e-5
-    assert (b_r - b_l).abs().max().item() < 1e-5
+    # Прямой скачок обеих ветвей в самой точке границы dt * r = 1e-2 (alpha ≈ omega, dt=2.5 и 30.0).
+    dt_edge = torch.tensor([1.0, 2.5, 30.0], dtype=torch.float32)
+    r_b_left = math.nextafter(1e-2, 0.0) / dt_edge
+    r_b_right = 1e-2 / dt_edge
+    inv_sqrt2 = 1.0 / math.sqrt(2.0)
+    b_edge = torch.tensor([1.0, 0.0], dtype=torch.float32).expand(3, 2)
+    g_edge = torch.zeros_like(b_edge)
+    _, _, q_el = zoh_discretize_2x2(r_b_left * inv_sqrt2, r_b_left * inv_sqrt2, dt_edge, b_edge, g_edge)
+    _, _, q_er = zoh_discretize_2x2(r_b_right * inv_sqrt2, r_b_right * inv_sqrt2, dt_edge, b_edge, g_edge)
+    jump_q = (q_er - q_el).abs().max().item()
+    assert jump_q < 1e-7, f"Скачок B_bar на пороге Тейлора 1e-2 превысил 1e-7: {jump_q}"
 
     loss = (a_l.sum() + b_l.sum() + q_l.sum()) + (a_r.sum() + b_r.sum() + q_r.sum())
     loss.backward()
@@ -367,3 +357,125 @@ def test_base_12m_parameter_budget_and_log_uniform_tau_init() -> None:
     ssm_params = _count_params(ssm)
     assert 500_000 <= fe_params <= 800_000, f"Неожиданный бюджет FrontEnd: {fe_params}"
     assert 1_100_000 <= ssm_params <= 1_350_000, f"Неожиданный бюджет 1xBioSSM: {ssm_params}"
+
+
+def test_parallel_scan_backward_matches_loop_and_gradcheck() -> None:
+    """Сверяет O(L)-autograd parallel_scan_2x2 с рекуррентным циклом и gradcheck в FP64."""
+    torch.manual_seed(101)
+    # 1. FP32 проверка на длине нестепени двойки (L=17) и случайной проекции потерь.
+    batch_size, seq_len, channels = 2, 17, 5
+    a_base = torch.empty(batch_size, seq_len, channels).uniform_(0.3, 0.9)
+    b_base = torch.empty(batch_size, seq_len, channels).uniform_(-0.3, 0.3)
+    rhs_base = torch.randn(batch_size, seq_len, channels, 2)
+    h0_base = torch.randn(batch_size, channels, 2)
+    grad_target = torch.randn(batch_size, seq_len, channels, 2)
+
+    a_scan = a_base.clone().requires_grad_(True)
+    b_scan = b_base.clone().requires_grad_(True)
+    rhs_scan = rhs_base.clone().requires_grad_(True)
+    h0_scan = h0_base.clone().requires_grad_(True)
+    h_scan = parallel_scan_2x2(a_scan, b_scan, rhs_scan, h0=h0_scan)
+    (h_scan * grad_target).sum().backward()
+
+    a_ref = a_base.clone().requires_grad_(True)
+    b_ref = b_base.clone().requires_grad_(True)
+    rhs_ref = rhs_base.clone().requires_grad_(True)
+    h0_ref = h0_base.clone().requires_grad_(True)
+    h_curr = h0_ref
+    states: list[torch.Tensor] = []
+    for idx in range(seq_len):
+        h_re = a_ref[:, idx] * h_curr[..., 0] - b_ref[:, idx] * h_curr[..., 1] + rhs_ref[:, idx, ..., 0]
+        h_im = a_ref[:, idx] * h_curr[..., 1] + b_ref[:, idx] * h_curr[..., 0] + rhs_ref[:, idx, ..., 1]
+        h_curr = torch.stack((h_re, h_im), dim=-1)
+        states.append(h_curr)
+    h_loop = torch.stack(states, dim=1)
+    (h_loop * grad_target).sum().backward()
+
+    assert torch.allclose(h_scan, h_loop, atol=1e-5, rtol=1e-5)
+    for name, g_scan, g_ref in (
+        ("grad_a", a_scan.grad, a_ref.grad),
+        ("grad_b", b_scan.grad, b_ref.grad),
+        ("grad_rhs", rhs_scan.grad, rhs_ref.grad),
+        ("grad_h0", h0_scan.grad, h0_ref.grad),
+    ):
+        assert g_scan is not None and g_ref is not None
+        diff = (g_scan - g_ref).abs().max().item()
+        assert diff < 1e-5, f"Расхождение {name} в FP32 превысило 1e-5: {diff}"
+
+    # 2. Строгий gradcheck в FP64 на малой форме (включая ветку h0=None и L=1).
+    a64 = torch.empty(2, 5, 2, dtype=torch.float64).uniform_(0.4, 0.85).requires_grad_(True)
+    b64 = torch.empty(2, 5, 2, dtype=torch.float64).uniform_(-0.25, 0.25).requires_grad_(True)
+    rhs64 = torch.randn(2, 5, 2, 2, dtype=torch.float64, requires_grad=True)
+    h0_64 = torch.randn(2, 2, 2, dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(
+        lambda aa, bb, rr, hh: parallel_scan_2x2(aa, bb, rr, h0=hh),
+        (a64, b64, rhs64, h0_64),
+        eps=1e-6,
+        atol=1e-9,
+        rtol=1e-7,
+    )
+    assert torch.autograd.gradcheck(
+        lambda aa, bb, rr: parallel_scan_2x2(aa, bb, rr, h0=None),
+        (a64[:, :1], b64[:, :1], rhs64[:, :1]),
+        eps=1e-6,
+        atol=1e-9,
+        rtol=1e-7,
+    )
+
+
+def test_omega_decoupled_from_dynamic_alpha_and_return_h_last() -> None:
+    """Проверяет, что частота omega не схлопывается при изменении b_alpha (alpha -> 0+)."""
+    torch.manual_seed(5)
+    cfg = ModelConfig.tiny()
+    block = BioSSMBlock(cfg).eval()
+    x = torch.randn(2, 6, cfg.d_model)
+    m_obs = torch.ones(2, 6)
+    u_exo = torch.randn(2, 6, EXO_DIM)
+
+    with torch.no_grad():
+        u_act, _gate, ch_s, mode_raw = block._project_inputs(x)
+        alpha_1, omega_1, _, _, _, _ = block._build_ssm_params(u_act, ch_s, mode_raw, m_obs, u_exo)
+        # Имитируем приближение к бифуркации Хопфа: резко уменьшаем b_alpha.
+        block.b_alpha.fill_(-30.0)
+        alpha_2, omega_2, _, _, _, _ = block._build_ssm_params(u_act, ch_s, mode_raw, m_obs, u_exo)
+
+        assert torch.all(alpha_2 < alpha_1)
+        assert torch.allclose(omega_1, omega_2, atol=1e-12, rtol=0.0)
+
+        # Проверяем return_h_seq=False в forward_sequence.
+        dt_sec = torch.full((2, 6), 30.0)
+        _y_full, h_full, _a_full = block.forward_sequence(x, dt_sec, m_obs, u_exo, return_h_seq=True)
+        _y_last, h_last, _a_last = block.forward_sequence(x, dt_sec, m_obs, u_exo, return_h_seq=False)
+        assert h_last.shape == (2, cfg.d_model * cfg.ssm_expand, cfg.n_modes, 2)
+        assert torch.allclose(h_last, h_full[:, -1], atol=0.0, rtol=0.0)
+
+
+def test_readout_only_force_fp32_preserves_eps_perturbation_on_fp16_model() -> None:
+    """Проверяет, что readout_only(..., force_fp32=True) сохраняет отклик на eps=1e-3 в FP16."""
+    torch.manual_seed(17)
+    cfg = ModelConfig.tiny()
+    block_fp32 = BioSSMBlock(cfg).eval()
+    block_fp16 = BioSSMBlock(cfg).eval()
+    block_fp16.load_state_dict(block_fp32.state_dict())
+    block_fp16.half()
+
+    x_t = torch.randn(2, cfg.d_model)
+    h_curr = torch.randn(2, cfg.d_model * cfg.ssm_expand, cfg.n_modes, 2)
+    direction = torch.randn_like(h_curr)
+    direction = direction / torch.linalg.vector_norm(direction.reshape(2, -1), dim=-1).view(2, 1, 1, 1)
+    h_pert = h_curr + 1e-3 * direction
+
+    with torch.no_grad():
+        ref_base = block_fp32.readout_only(x_t, h_curr, force_fp32=True)
+        ref_pert = block_fp32.readout_only(x_t, h_pert, force_fp32=True)
+        ref_delta = ref_pert - ref_base
+
+        with torch.amp.autocast(device_type="cpu", dtype=torch.float16):
+            y_base = block_fp16.readout_only(x_t.half(), h_curr, force_fp32=True)
+            y_pert = block_fp16.readout_only(x_t.half(), h_pert, force_fp32=True)
+
+    assert y_base.dtype == torch.float32
+    assert y_pert.dtype == torch.float32
+    actual_delta = y_pert - y_base
+    assert torch.linalg.vector_norm(actual_delta) > 0.0
+    assert torch.allclose(actual_delta, ref_delta, atol=2e-5, rtol=5e-2)
