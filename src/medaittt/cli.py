@@ -192,6 +192,7 @@ def _cmd_train_session(args: argparse.Namespace) -> int:
     from medaittt.config import ModelConfig
     from medaittt.model.backbone import MedAITTTModel
     from medaittt.shards.io import TokenShardReader
+    from medaittt.train.ddp import resolve_ddp_world_size, run_ddp_train_session
     from medaittt.train.sampler import DeterministicShardSampler
     from medaittt.train.stages import (
         CheckpointFingerprintMismatchError,
@@ -199,6 +200,48 @@ def _cmd_train_session(args: argparse.Namespace) -> int:
         TrainSessionConfig,
         load_stage3_artifacts,
     )
+
+    session_cfg = TrainSessionConfig(
+        stage=args.stage,
+        run_seed=args.seed,
+        total_steps=args.steps,
+        batch_size=args.batch_size,
+        seq_len=args.seq_len,
+        lr=args.lr,
+        weight_decay=args.weight_decay,
+        grad_clip_norm=args.grad_clip_norm,
+        max_hours=args.max_hours,
+        checkpoint_every=args.checkpoint_every,
+        mask_channel_prob=args.mask_channel_prob,
+        modality_dropout_p=args.modality_dropout_p,
+        lambda_vic=args.lambda_vic,
+        lambda_aux=args.lambda_aux,
+        cal_len=args.cal_len,
+        eval_len=args.eval_len,
+        gap_steps=args.gap_steps,
+        k_inner=args.k_inner,
+        beta_fisher=args.beta_fisher,
+        gamma_ewc=args.gamma_ewc,
+        max_frob_radius=args.max_frob_radius,
+        init_eta_cal=args.init_eta_cal,
+    )
+    world_size = resolve_ddp_world_size(args.nproc, args.batch_size, bool(args.cpu))
+    if world_size > 1:
+        summary = run_ddp_train_session(
+            preset=args.preset,
+            shard_dirs=[Path(p) for p in args.shard_dir],
+            split=args.split,
+            session_cfg=session_cfg,
+            work_dir=Path(args.work_dir),
+            world_size=world_size,
+            backend=args.dist_backend,
+            use_cpu=bool(args.cpu),
+            max_steps=args.max_steps,
+            init_from=None if args.init_from is None else Path(args.init_from),
+            fisher_from=None if args.fisher_from is None else Path(args.fisher_from),
+        )
+        print(json.dumps(summary, ensure_ascii=False))
+        return 0
 
     cfg = _build_model_config(args.preset)
     assert isinstance(cfg, ModelConfig)
@@ -227,30 +270,6 @@ def _cmd_train_session(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
 
-    session_cfg = TrainSessionConfig(
-        stage=args.stage,
-        run_seed=args.seed,
-        total_steps=args.steps,
-        batch_size=args.batch_size,
-        seq_len=args.seq_len,
-        lr=args.lr,
-        weight_decay=args.weight_decay,
-        grad_clip_norm=args.grad_clip_norm,
-        max_hours=args.max_hours,
-        checkpoint_every=args.checkpoint_every,
-        mask_channel_prob=args.mask_channel_prob,
-        modality_dropout_p=args.modality_dropout_p,
-        lambda_vic=args.lambda_vic,
-        lambda_aux=args.lambda_aux,
-        cal_len=args.cal_len,
-        eval_len=args.eval_len,
-        gap_steps=args.gap_steps,
-        k_inner=args.k_inner,
-        beta_fisher=args.beta_fisher,
-        gamma_ewc=args.gamma_ewc,
-        max_frob_radius=args.max_frob_radius,
-        init_eta_cal=args.init_eta_cal,
-    )
     readers = [TokenShardReader(Path(p)) for p in args.shard_dir]
     try:
         sampler = DeterministicShardSampler(readers, split=args.split, seq_len=args.seq_len)
@@ -501,6 +520,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_train.add_argument("--init-from", default=None)
     p_train.add_argument("--fisher-from", default=None)
     p_train.add_argument("--cpu", action="store_true")
+    p_train.add_argument(
+        "--nproc",
+        default="auto",
+        help="Число параллельных процессов DDP ('auto' задействует все доступные GPU) или целое число >= 1.",
+    )
+    p_train.add_argument(
+        "--dist-backend",
+        choices=("auto", "nccl", "gloo"),
+        default="auto",
+        help="Бэкенд torch.distributed (auto -> nccl на CUDA, gloo на CPU).",
+    )
     p_train.set_defaults(func=_cmd_train_session)
 
     p_cal = sub.add_parser("calibrate-stage3", help="Выполняет калибровку SVD, Fisher F0 и Engram.")

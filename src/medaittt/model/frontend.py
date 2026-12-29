@@ -6,6 +6,7 @@ import math
 
 import torch
 from torch import Tensor, nn
+from torch.utils.checkpoint import checkpoint as _activation_checkpoint
 
 from medaittt.config import ModelConfig
 from medaittt.shards.schema import (
@@ -18,6 +19,7 @@ from medaittt.shards.schema import (
 )
 
 _NUM_BRANCH_IN_DIM: int = NUM_CHANNELS * 3 + 1 + EXO_DIM + EXO_MASK_DIM
+_WAVE_ENCODE_CHUNK: int = 256
 # Соответствие групп m_exo каналам u_exo: 0..7 циркадные (группа 0), 8 (1), 9 (2), 10..11 (3).
 _EXO_GROUP_INDEX: tuple[int, ...] = (0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 3)
 
@@ -233,6 +235,35 @@ class DualPathFrontEnd(nn.Module):
         )
         return self.num_encoder(num_features)
 
+    def _encode_wave_chunk(self, wave_chunk: Tensor) -> Tensor:
+        """Кодирует один чанк волновых окон (GroupNorm не зависит от размера батча)."""
+        return self.wave_encoder(wave_chunk).squeeze(-1)
+
+    def _encode_flat_waves_chunked(self, flat_waves: Tensor) -> Tensor:
+        """Прогоняет волны чанками по ``_WAVE_ENCODE_CHUNK`` с опциональным checkpointing."""
+        total = int(flat_waves.shape[0])
+        if total == 0:
+            return self._encode_wave_chunk(flat_waves)
+        use_ckpt = (
+            torch.is_grad_enabled()
+            and not getattr(self, "_disable_activation_checkpointing", False)
+            and (
+                flat_waves.requires_grad
+                or any(param.requires_grad for param in self.wave_encoder.parameters())
+            )
+        )
+        chunks: list[Tensor] = []
+        for start in range(0, total, _WAVE_ENCODE_CHUNK):
+            chunk = flat_waves[start : start + _WAVE_ENCODE_CHUNK]
+            if use_ckpt:
+                encoded_chunk = _activation_checkpoint(
+                    self._encode_wave_chunk, chunk, use_reentrant=False
+                )
+            else:
+                encoded_chunk = self._encode_wave_chunk(chunk)
+            chunks.append(encoded_chunk)
+        return chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=0)
+
     def _encode_waves(
         self,
         x_wave: Tensor,
@@ -246,7 +277,8 @@ class DualPathFrontEnd(nn.Module):
         x_wave_clean = _masked_sanitize(x_wave, wave_mask_4d)
 
         flat_waves = x_wave_clean.reshape(batch_size * seq_len, WAVE_CHANNELS, WAVE_SAMPLES)
-        encoded = self.wave_encoder(flat_waves).squeeze(-1)
+        # Безусловный вызов wave_encoder сохраняет присутствие градиентов при DDP без лишних поисков.
+        encoded = self._encode_flat_waves_chunked(flat_waves)
         wave_feat = self.wave_norm(self.wave_proj(encoded)).view(batch_size, seq_len, self.branch_dim)
 
         has_wave = m_wave_clean > 0.5

@@ -7,6 +7,7 @@ import math
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
+from torch.utils.checkpoint import checkpoint as _activation_checkpoint
 
 from medaittt.config import ModelConfig
 from medaittt.shards.schema import EXO_DIM
@@ -14,6 +15,18 @@ from medaittt.shards.schema import EXO_DIM
 _TAYLOR_THRESHOLD: float = 1e-2
 _TAYLOR_THRESHOLD_SQ: float = _TAYLOR_THRESHOLD * _TAYLOR_THRESHOLD
 _SMALL_ANGLE_LIMIT: float = 0.2
+_SSM_TIME_CHUNK: int = 128
+
+
+def _can_checkpoint(module: nn.Module, *tensors: Tensor) -> bool:
+    """Определяет, можно ли безопасно применить gradient checkpointing к модулю."""
+    if not torch.is_grad_enabled():
+        return False
+    if getattr(module, "_disable_activation_checkpointing", False):
+        return False
+    if any(t.requires_grad for t in tensors):
+        return True
+    return any(param.requires_grad for param in module.parameters())
 
 
 def _complex_mul_pair(ar: Tensor, ai: Tensor, br: Tensor, bi: Tensor) -> tuple[Tensor, Tensor]:
@@ -431,6 +444,124 @@ class BioSSMBlock(nn.Module):
             return _linear_fp32(y_ch, self.out_proj)
         return self.out_proj(y_ch.to(dtype=self.out_proj.weight.dtype))
 
+    def _discretize_slice(
+        self,
+        u_c: Tensor,
+        ch_c: Tensor,
+        mode_c: Tensor,
+        dt_c: Tensor,
+        m_c: Tensor,
+        exo_c: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Дискретизирует один временной срез ``(B, C, ...)`` строго в FP32."""
+        with torch.amp.autocast(device_type=u_c.device.type, enabled=False):
+            alpha, omega, b_eff, g_eff, _c_re, _c_im = self._build_ssm_params(
+                u_c, ch_c, mode_c, m_c, exo_c
+            )
+            dt_bc = dt_c.float().unsqueeze(-1).unsqueeze(-1)
+            a, b, rhs = zoh_discretize_2x2(alpha, omega, dt_bc, b_eff, g_eff)
+            alpha_min = alpha.amin(dim=(-2, -1))
+            return a, b, rhs, alpha_min
+
+    def _discretize_chunked(
+        self,
+        u_act: Tensor,
+        ch_s: Tensor,
+        mode_raw: Tensor,
+        dt_clean: Tensor,
+        m_obs_clean: Tensor,
+        u_exo: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Выполняет ZOH-дискретизацию чанками по ``_SSM_TIME_CHUNK``, исключая всплеск VRAM."""
+        seq_len = int(u_act.shape[1])
+        if seq_len == 0:
+            return self._discretize_slice(u_act, ch_s, mode_raw, dt_clean, m_obs_clean, u_exo)
+        use_ckpt = _can_checkpoint(self, u_act, ch_s, mode_raw, dt_clean, m_obs_clean, u_exo)
+        a_list: list[Tensor] = []
+        b_list: list[Tensor] = []
+        rhs_list: list[Tensor] = []
+        amin_list: list[Tensor] = []
+        for start in range(0, seq_len, _SSM_TIME_CHUNK):
+            end = start + _SSM_TIME_CHUNK
+            args = (
+                u_act[:, start:end],
+                ch_s[:, start:end],
+                mode_raw[:, start:end],
+                dt_clean[:, start:end],
+                m_obs_clean[:, start:end],
+                u_exo[:, start:end],
+            )
+            if use_ckpt:
+                a_c, b_c, rhs_c, amin_c = _activation_checkpoint(
+                    self._discretize_slice, *args, use_reentrant=False
+                )
+            else:
+                a_c, b_c, rhs_c, amin_c = self._discretize_slice(*args)
+            a_list.append(a_c)
+            b_list.append(b_c)
+            rhs_list.append(rhs_c)
+            amin_list.append(amin_c)
+        if len(a_list) == 1:
+            return a_list[0], b_list[0], rhs_list[0], amin_list[0]
+        return (
+            torch.cat(a_list, dim=1),
+            torch.cat(b_list, dim=1),
+            torch.cat(rhs_list, dim=1),
+            torch.cat(amin_list, dim=1),
+        )
+
+    def _readout_chunked(
+        self,
+        u_act: Tensor,
+        gate: Tensor,
+        c_re: Tensor,
+        c_im: Tensor,
+        h_seq: Tensor,
+    ) -> Tensor:
+        """Считывает выход из ``h_seq`` чанками по ``_SSM_TIME_CHUNK`` без удержания ``(B, L, D, M)``."""
+        seq_len = int(u_act.shape[1])
+        if seq_len == 0:
+            return self._readout(u_act, gate, c_re, c_im, h_seq)
+        use_ckpt = _can_checkpoint(self, u_act, gate, c_re, c_im, h_seq)
+        y_list: list[Tensor] = []
+        for start in range(0, seq_len, _SSM_TIME_CHUNK):
+            end = start + _SSM_TIME_CHUNK
+            args = (
+                u_act[:, start:end],
+                gate[:, start:end],
+                c_re[:, start:end],
+                c_im[:, start:end],
+                h_seq[:, start:end],
+            )
+            if use_ckpt:
+                y_c = _activation_checkpoint(self._readout, *args, use_reentrant=False)
+            else:
+                y_c = self._readout(*args)
+            y_list.append(y_c)
+        return y_list[0] if len(y_list) == 1 else torch.cat(y_list, dim=1)
+
+    def _forward_sequence_impl(
+        self,
+        x: Tensor,
+        dt_clean: Tensor,
+        m_obs_clean: Tensor,
+        u_exo: Tensor,
+        h0: Tensor | None,
+        return_h_seq: bool,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Внутренняя реализация параллельного прохода с чанкованием ZOH и readout."""
+        u_act, gate, ch_s, mode_raw = self._project_inputs(x)
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            a, b, rhs, alpha_min_seq = self._discretize_chunked(
+                u_act, ch_s, mode_raw, dt_clean, m_obs_clean, u_exo
+            )
+            h_seq = parallel_scan_2x2(a, b, rhs, h0=h0)
+            c_re = mode_raw[..., 4].float()
+            c_im = mode_raw[..., 5].float()
+        y_seq = self._readout_chunked(u_act, gate, c_re, c_im, h_seq)
+        h_out = h_seq if (return_h_seq or h_seq.shape[1] == 0) else h_seq[:, -1]
+        return y_seq, h_out, alpha_min_seq
+
     def forward_sequence(
         self,
         x: Tensor,
@@ -462,18 +593,13 @@ class BioSSMBlock(nn.Module):
         dt_clean = _normalize_scalar_tensor(dt_sec, lead_shape, "dt_sec")
         m_obs_clean = _normalize_scalar_tensor(m_obs, lead_shape, "m_obs")
 
-        u_act, gate, ch_s, mode_raw = self._project_inputs(x)
-        with torch.amp.autocast(device_type=x.device.type, enabled=False):
-            alpha, omega, b_eff, g_eff, c_re, c_im = self._build_ssm_params(
-                u_act, ch_s, mode_raw, m_obs_clean, u_exo
-            )
-            dt_bc = dt_clean.float().unsqueeze(-1).unsqueeze(-1)
-            a, b, rhs = zoh_discretize_2x2(alpha, omega, dt_bc, b_eff, g_eff)
-            h_seq = parallel_scan_2x2(a, b, rhs, h0=h0)
-            alpha_min_seq = alpha.amin(dim=(-2, -1))
-        y_seq = self._readout(u_act, gate, c_re, c_im, h_seq)
-        h_out = h_seq if (return_h_seq or h_seq.shape[1] == 0) else h_seq[:, -1]
-        return y_seq, h_out, alpha_min_seq
+        # При return_h_seq=False сохраняем на границах слоя только (x, dt, m_obs, u_exo).
+        if not return_h_seq and int(x.shape[1]) > 0 and _can_checkpoint(self, x, dt_clean, m_obs_clean, u_exo):
+            def _ckpt_fn(x_in: Tensor, dt_in: Tensor, m_in: Tensor, exo_in: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+                return self._forward_sequence_impl(x_in, dt_in, m_in, exo_in, h0=h0, return_h_seq=False)
+
+            return _activation_checkpoint(_ckpt_fn, x, dt_clean, m_obs_clean, u_exo, use_reentrant=False)
+        return self._forward_sequence_impl(x, dt_clean, m_obs_clean, u_exo, h0=h0, return_h_seq=return_h_seq)
 
     def step(
         self,

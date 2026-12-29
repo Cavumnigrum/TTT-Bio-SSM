@@ -990,3 +990,157 @@ def test_fingerprint_grad_clip_total_steps_none_and_stage3_len_guard(tmp_path: P
         torch.save(payload, s3_path)
         with pytest.raises(ValueError, match="ровно 2 слоя"):
             load_stage3_artifacts(s3_path)
+
+
+def test_sampler_rank_slicing_matches_full_global_batch(tmp_path: Path) -> None:
+    """Проверяет побитовое равенство rank-срезов сэмплера полному глобальному батчу."""
+    shard_dir = _build_synthetic_shard(tmp_path / "shard_rank", n_subjects=6, n_tokens=64)
+    fields = (
+        "t_sec",
+        "dt_sec",
+        "x_num",
+        "m_num",
+        "delta_num",
+        "sqi",
+        "u_exo",
+        "m_exo",
+        "x_wave",
+        "m_wave",
+        "valid_mask",
+    )
+    with TokenShardReader(shard_dir) as reader:
+        sampler = DeterministicShardSampler([reader], split="pretrain_train", seq_len=16)
+
+        full_s1 = sampler.sample_stage1_batch(run_seed=19, global_step=5, batch_size=4, mask_channel_prob=0.3)
+        part0_s1 = sampler.sample_stage1_batch(
+            run_seed=19, global_step=5, batch_size=4, mask_channel_prob=0.3, rank=0, world_size=2
+        )
+        part1_s1 = sampler.sample_stage1_batch(
+            run_seed=19, global_step=5, batch_size=4, mask_channel_prob=0.3, rank=1, world_size=2
+        )
+        for name in fields:
+            joined = torch.cat((getattr(part0_s1, name), getattr(part1_s1, name)), dim=0)
+            assert torch.equal(joined, getattr(full_s1, name)), f"Расхождение Stage 1 поля {name}"
+
+        full_cal, full_eval = sampler.sample_stage2_bilevel_batch(
+            run_seed=23, global_step=3, batch_size=4, cal_len=12, eval_len=12, gap_steps=4
+        )
+        p0_cal, p0_eval = sampler.sample_stage2_bilevel_batch(
+            run_seed=23, global_step=3, batch_size=4, cal_len=12, eval_len=12, gap_steps=4, rank=0, world_size=2
+        )
+        p1_cal, p1_eval = sampler.sample_stage2_bilevel_batch(
+            run_seed=23, global_step=3, batch_size=4, cal_len=12, eval_len=12, gap_steps=4, rank=1, world_size=2
+        )
+        for name in fields:
+            assert torch.equal(torch.cat((getattr(p0_cal, name), getattr(p1_cal, name)), dim=0), getattr(full_cal, name))
+            assert torch.equal(torch.cat((getattr(p0_eval, name), getattr(p1_eval, name)), dim=0), getattr(full_eval, name))
+
+        with pytest.raises(ValueError, match="делиться"):
+            sampler.sample_stage1_batch(run_seed=1, global_step=0, batch_size=3, rank=0, world_size=2)
+        with pytest.raises(ValueError, match="делиться"):
+            sampler.sample_stage2_bilevel_batch(
+                run_seed=1, global_step=0, batch_size=3, cal_len=12, eval_len=12, gap_steps=2, rank=0, world_size=2
+            )
+
+
+def test_ddp_multiprocess_stage1_and_stage2_cli_and_resume(tmp_path: Path) -> None:
+    """Реальный 2-процессный DDP (gloo): Этап 1, резюм без префикса 'module.' и Этап 2."""
+    from medaittt.train import resolve_ddp_world_size, run_ddp_train_session
+
+    assert resolve_ddp_world_size("auto", batch_size=4, use_cpu=True) == 1
+    assert resolve_ddp_world_size("2", batch_size=4, use_cpu=True) == 2
+    with pytest.raises(ValueError):
+        resolve_ddp_world_size("3", batch_size=4, use_cpu=True)
+
+    shard_dir = _build_synthetic_shard(tmp_path / "shard_ddp", n_subjects=6, n_tokens=64)
+    work_s1 = tmp_path / "ddp_stage1"
+    work_s2 = tmp_path / "ddp_stage2"
+
+    cfg_s1 = TrainSessionConfig(
+        stage=1,
+        run_seed=71,
+        total_steps=4,
+        batch_size=4,
+        seq_len=24,
+        checkpoint_every=2,
+        lr=3e-4,
+    )
+    summary_p1 = run_ddp_train_session(
+        preset="tiny",
+        shard_dirs=[shard_dir],
+        split="pretrain_train",
+        session_cfg=cfg_s1,
+        work_dir=work_s1,
+        world_size=2,
+        backend="gloo",
+        use_cpu=True,
+        max_steps=2,
+    )
+    assert summary_p1["status"] == "paused"
+    assert summary_p1["global_step"] == 2
+    assert summary_p1["world_size"] == 2
+
+    ckpt_p1 = torch.load(work_s1 / "checkpoint.pt", map_location="cpu", weights_only=True)
+    assert not any(k.startswith("module.") for k in ckpt_p1["model_state_dict"])
+    standalone_model = MedAITTTModel(ModelConfig.tiny())
+    standalone_model.load_state_dict(ckpt_p1["model_state_dict"])
+
+    lines_p1 = _assert_utf8_no_bom(work_s1 / "metrics.jsonl").strip().splitlines()
+    assert len(lines_p1) == 2
+    assert [json.loads(line)["global_step"] for line in lines_p1] == [0, 1]
+
+    # Резюм Этапа 1 до завершения.
+    summary_p2 = run_ddp_train_session(
+        preset="tiny",
+        shard_dirs=[shard_dir],
+        split="pretrain_train",
+        session_cfg=cfg_s1,
+        work_dir=work_s1,
+        world_size=2,
+        backend="gloo",
+        use_cpu=True,
+    )
+    assert summary_p2["status"] == "completed"
+    assert summary_p2["global_step"] == 4
+    lines_p2 = _assert_utf8_no_bom(work_s1 / "metrics.jsonl").strip().splitlines()
+    assert len(lines_p2) == 4
+    assert [json.loads(line)["global_step"] for line in lines_p2] == [0, 1, 2, 3]
+
+    # Этап 2 с --init-from из чекпоинта Этапа 1.
+    init_eta_before = _inv_softplus_test = math.log(math.expm1(0.05))
+    cfg_s2 = TrainSessionConfig(
+        stage=2,
+        run_seed=72,
+        total_steps=2,
+        batch_size=4,
+        seq_len=24,
+        cal_len=12,
+        eval_len=12,
+        gap_steps=2,
+        k_inner=2,
+        checkpoint_every=2,
+        lr=1e-2,
+        init_eta_cal=0.05,
+    )
+    summary_s2 = run_ddp_train_session(
+        preset="tiny",
+        shard_dirs=[shard_dir],
+        split="pretrain_train",
+        session_cfg=cfg_s2,
+        work_dir=work_s2,
+        world_size=2,
+        backend="gloo",
+        use_cpu=True,
+        init_from=work_s1 / "checkpoint.pt",
+    )
+    assert summary_s2["status"] == "completed"
+    assert summary_s2["global_step"] == 2
+    assert summary_s2["world_size"] == 2
+    ckpt_s2 = torch.load(work_s2 / "checkpoint.pt", map_location="cpu", weights_only=True)
+    assert not any(k.startswith("module.") for k in ckpt_s2["model_state_dict"])
+    log_eta = ckpt_s2["log_eta_cal"]
+    assert torch.isfinite(log_eta).all()
+    assert float((log_eta - init_eta_before).abs().max().item()) > 0.0
+    for line in _assert_utf8_no_bom(work_s2 / "metrics.jsonl").strip().splitlines():
+        rec = json.loads(line)
+        assert math.isfinite(rec["loss"]) and math.isfinite(rec["eta_cal_mean"])

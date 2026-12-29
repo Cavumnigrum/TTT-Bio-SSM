@@ -230,6 +230,17 @@ class MedAITTTModel(nn.Module):
         self.ettt_layers = nn.ModuleList([ElasticGatedTTTBlock(cfg) for _ in range(_NUM_ETTT_LAYERS)])
         self.jepa_head = MultiHorizonJEPAHead(cfg)
 
+    def set_activation_checkpointing(self, enabled: bool) -> None:
+        """Включает или отключает gradient checkpointing на ``frontend`` и слоях ``Bio-SSM``.
+
+        Args:
+            enabled: Если ``True``, активации волн и ``Bio-SSM`` пересчитываются в backward.
+        """
+        disabled = not bool(enabled)
+        self.frontend._disable_activation_checkpointing = disabled  # type: ignore[attr-defined]
+        for layer in self.ssm_layers:
+            layer._disable_activation_checkpointing = disabled  # type: ignore[attr-defined]
+
     def _validate_fast_states(
         self,
         fast_states: tuple[LoRAFastState, LoRAFastState],

@@ -222,20 +222,36 @@ jobs:
               ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
             if [ "${EFFECTIVE_EXECUTE}" = "true" ]; then
               if kaggle datasets files "${EFFECTIVE_USERNAME}/medaittt-code" >/dev/null 2>&1; then
-                kaggle datasets version -p "${KAGGLE_PKG_DIR}/code-dataset" -m "Automated wheel deploy"
+                kaggle datasets version -p "${KAGGLE_PKG_DIR}/code-dataset" -m "Automated wheel deploy (${GITHUB_SHA:0:7})"
               else
                 kaggle datasets create -p "${KAGGLE_PKG_DIR}/code-dataset"
               fi
+              for _attempt in $(seq 1 24); do
+                DS_STATUS="$(kaggle datasets status "${EFFECTIVE_USERNAME}/medaittt-code" 2>/dev/null || true)"
+                if printf '%s' "${DS_STATUS}" | grep -iq 'ready'; then
+                  break
+                fi
+                sleep 5
+              done
               EFFECTIVE_USERNAME="${EFFECTIVE_USERNAME}" WHEEL_PATH="${WHEEL_PATH}" python -c "import os; from pathlib import Path; from medaittt.kaggle.autopilot import _default_cli_runner; from medaittt.kaggle.generator import wait_for_dataset_file_size; whl = Path(os.environ['WHEEL_PATH']); wait_for_dataset_file_size(_default_cli_runner, os.environ['EFFECTIVE_USERNAME'] + '/medaittt-code', whl.name, whl.stat().st_size, max_attempts=36, poll_sec=5.0)"
+              mkdir -p state
+              printf '%s\n' "${GITHUB_SHA}" > state/deployed_wheel_sha.txt
             else
               echo "dry_run: пропуск kaggle datasets version/create"
             fi
           }
 
+          DEPLOYED_SHA=""
+          if [ -f state/deployed_wheel_sha.txt ]; then
+            DEPLOYED_SHA="$(tr -d '[:space:]' < state/deployed_wheel_sha.txt)"
+          fi
           if [ "${ACTION}" = "deploy-code" ]; then
             build_and_publish_wheel
           elif [ "${EFFECTIVE_EXECUTE}" = "true" ] && ! kaggle datasets files "${EFFECTIVE_USERNAME}/medaittt-code" >/dev/null 2>&1; then
             echo "Первичный авто-деплой wheel-пакета ${EFFECTIVE_USERNAME}/medaittt-code..."
+            build_and_publish_wheel
+          elif [ "${EFFECTIVE_EXECUTE}" = "true" ] && [ "${DEPLOYED_SHA}" != "${GITHUB_SHA}" ]; then
+            echo "Авто-обновление wheel-пакета ${EFFECTIVE_USERNAME}/medaittt-code (${DEPLOYED_SHA:-none} -> ${GITHUB_SHA})..."
             build_and_publish_wheel
           else
             # На каждом часовом тике пересобираем stdlib-ноутбуки в runner.temp без сборки wheel.
@@ -335,6 +351,9 @@ jobs:
           fi
           if [ -f session_plan.json ]; then
             git add -- session_plan.json
+          fi
+          if [ -f deployed_wheel_sha.txt ]; then
+            git add -- deployed_wheel_sha.txt
           fi
           if [ -z "$(git diff --cached --name-only)" ]; then
             exit 0

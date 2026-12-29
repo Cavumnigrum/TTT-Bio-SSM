@@ -479,3 +479,62 @@ def test_readout_only_force_fp32_preserves_eps_perturbation_on_fp16_model() -> N
     actual_delta = y_pert - y_base
     assert torch.linalg.vector_norm(actual_delta) > 0.0
     assert torch.allclose(actual_delta, ref_delta, atol=2e-5, rtol=5e-2)
+
+
+def test_checkpointed_chunked_ssm_and_frontend_exact_grads_and_low_memory() -> None:
+    """Проверяет экономию >= 6x буферов autograd и точность forward/grad при L=300."""
+    from medaittt.model.backbone import MedAITTTModel
+
+    cfg = ModelConfig.tiny()
+    gen = torch.Generator().manual_seed(77)
+    batch = _make_batch(batch_size=2, seq_len=300, generator=gen, m_wave_prob=0.7)
+
+    def _run_with_mem(checkpointing: bool) -> tuple[int, dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+        torch.manual_seed(123)
+        model = MedAITTTModel(cfg)
+        model.train()
+        model.set_activation_checkpointing(checkpointing)
+        seen_storages: dict[int, int] = {}
+
+        def _pack(tensor: torch.Tensor) -> torch.Tensor:
+            if tensor.requires_grad or tensor.grad_fn is not None:
+                storage = tensor.untyped_storage()
+                seen_storages[storage.data_ptr()] = max(
+                    seen_storages.get(storage.data_ptr(), 0),
+                    int(storage.nbytes()),
+                )
+            return tensor
+
+        def _unpack(tensor: torch.Tensor) -> torch.Tensor:
+            return tensor
+
+        with torch.autograd.graph.saved_tensors_hooks(_pack, _unpack):
+            out = model.forward_sequence(batch, modality_dropout_p=0.0)
+            loss = out.h_top.square().mean() + out.x_enc.square().mean()
+        loss.backward()
+
+        saved_bytes = sum(seen_storages.values())
+        outputs = {
+            "x_enc": out.x_enc.detach().clone(),
+            "h_top": out.h_top.detach().clone(),
+            "min_alphas": out.min_alphas.detach().clone(),
+        }
+        grads = {
+            name: (torch.zeros_like(param) if param.grad is None else param.grad.detach().clone())
+            for name, param in model.named_parameters()
+        }
+        return saved_bytes, outputs, grads
+
+    bytes_raw, out_raw, grads_raw = _run_with_mem(checkpointing=False)
+    bytes_opt, out_opt, grads_opt = _run_with_mem(checkpointing=True)
+
+    assert bytes_opt * 6 < bytes_raw, (
+        f"Ожидалось сокращение буферов >= 6x: raw={bytes_raw}, opt={bytes_opt}, "
+        f"ratio={bytes_raw / max(bytes_opt, 1):.2f}x"
+    )
+    for key in ("x_enc", "h_top", "min_alphas"):
+        assert torch.allclose(out_opt[key], out_raw[key], atol=1e-6, rtol=1e-5), f"Расхождение {key}"
+    for name in grads_raw:
+        assert torch.allclose(grads_opt[name], grads_raw[name], atol=1e-5, rtol=1e-5), (
+            f"Расхождение градиента {name}: max_diff={(grads_opt[name] - grads_raw[name]).abs().max().item()}"
+        )

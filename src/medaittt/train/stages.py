@@ -14,8 +14,10 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from torch import Tensor, nn
+from torch.nn.parallel import DistributedDataParallel as DDP
 
 from medaittt.model.backbone import MedAITTTModel, SequenceForwardOutput
 from medaittt.model.ettt import (
@@ -1205,6 +1207,109 @@ def _compute_session_fingerprint(model_fingerprint: str, cfg: TrainSessionConfig
     return hashlib.sha256(raw).hexdigest()
 
 
+def _configure_stage2_requires_grad(model: MedAITTTModel) -> None:
+    """Отключает ``requires_grad`` у параметров, не участвующих во внешнем шаге Этапа 2."""
+    for param in model.frontend.parameters():
+        param.requires_grad_(False)
+    for layer in model.ssm_layers[:2]:
+        for param in layer.parameters():
+            param.requires_grad_(False)
+    for block in model.ettt_layers:
+        # p_v используется только под .detach() внутри compute_key_and_target.
+        for param in block.p_v.parameters():
+            param.requires_grad_(False)
+
+
+class _DDPStepModule(nn.Module):
+    """Объединяет прямой проход Этапа 1 и полный двухуровневый шаг Этапа 2 для DDP."""
+
+    def __init__(self, model: MedAITTTModel, log_eta_cal: nn.Parameter) -> None:
+        super().__init__()
+        self.model = model
+        self.log_eta_cal = log_eta_cal
+
+    def forward(
+        self,
+        stage: int,
+        *,
+        batch_dev: TokenBatch | None = None,
+        modality_dropout_p: float = 0.5,
+        lambda_vic: float = 1.0,
+        lambda_aux: float = 0.5,
+        cal_dev: TokenBatch | None = None,
+        eval_dev: TokenBatch | None = None,
+        k_inner: int = 3,
+        fisher_diags: tuple[LoRAFastState, LoRAFastState] | None = None,
+        beta_fisher: float = 0.0,
+        gamma_ewc: float = 0.0,
+        max_frob_radius: float | None = 1.0,
+        use_amp: bool = False,
+    ) -> tuple[Tensor, ...]:
+        device_type = self.log_eta_cal.device.type
+        if stage == 1:
+            assert batch_dev is not None
+            with torch.amp.autocast(device_type=device_type, dtype=torch.float16, enabled=use_amp):
+                fast_states = self.model.init_fast_states()
+                out = self.model.forward_sequence(
+                    batch_dev, fast_states=fast_states, modality_dropout_p=modality_dropout_p
+                )
+                jepa_loss = _compute_multih_jepa_loss(self.model, batch_dev, out)
+                vic_loss = vicreg_loss(out.x_enc, batch_dev.valid_mask) + vicreg_loss(
+                    out.h_top, batch_dev.valid_mask
+                )
+                aux_loss = _compute_aux_ttt_loss(self.model, batch_dev, out, fast_states)
+                total_loss = jepa_loss + float(lambda_vic) * vic_loss + float(lambda_aux) * aux_loss
+            return total_loss, jepa_loss.detach(), vic_loss.detach(), aux_loss.detach()
+
+        assert cal_dev is not None and eval_dev is not None
+        target_device = self.log_eta_cal.device
+        eta_raw = F.softplus(self.log_eta_cal.float()).clamp(1e-6, 1.0)
+        eta_pair = (eta_raw, eta_raw) if eta_raw.ndim == 0 else (eta_raw[0], eta_raw[1])
+        cal_pair_mask = cal_dev.valid_mask[:, :-1] & cal_dev.valid_mask[:, 1:]
+        with torch.amp.autocast(device_type=device_type, dtype=torch.float16, enabled=use_amp):
+            init_states = self.model.init_fast_states()
+            cal_out = self.model.forward_sequence(cal_dev, fast_states=init_states, modality_dropout_p=0.0)
+            adapted_list: list[LoRAFastState] = []
+            for idx, (block, pair, init_s) in enumerate(
+                zip(self.model.ettt_layers, cal_out.ettt_aux_pairs, init_states)
+            ):
+                if bool(cal_pair_mask.any()):
+                    key_cal, target_cal = block.compute_key_and_target(*pair)
+                    f_diag = (
+                        None
+                        if fisher_diags is None
+                        else _lora_state_to_device(fisher_diags[idx], target_device)
+                    )
+                    adapted = differentiable_inner_adapt(
+                        q_batch=key_cal[cal_pair_mask],
+                        target_batch=target_cal[cal_pair_mask],
+                        w1_tilde=block.w1_tilde,
+                        w2_tilde=block.w2_tilde,
+                        init_state=init_s,
+                        n_steps=k_inner,
+                        lr=eta_pair[idx],
+                        fisher_diag=f_diag,
+                        gamma_ewc=gamma_ewc,
+                        beta_fisher=beta_fisher,
+                        gate_g=1.0,
+                        max_frob_radius=max_frob_radius,
+                        ln_weight=block.ttt_norm.weight,
+                        ln_bias=block.ttt_norm.bias,
+                        ln_eps=block.ttt_norm.eps,
+                    )
+                else:
+                    adapted = init_s
+                adapted_list.append(adapted)
+            eval_out = self.model.forward_sequence(
+                eval_dev,
+                fast_states=(adapted_list[0], adapted_list[1]),
+                modality_dropout_p=0.0,
+            )
+            eval_nll = _compute_multih_jepa_loss(self.model, eval_dev, eval_out)
+        eta_mean = 0.5 * (eta_pair[0].detach() + eta_pair[1].detach())
+        return eval_nll, eta_mean
+
+
 class TimeBudgetSessionRunner:
     """Управляет обучением до ``max_hours`` с атомарным сохранением и строгой сверкой резюма."""
 
@@ -1217,8 +1322,10 @@ class TimeBudgetSessionRunner:
         *,
         device: torch.device | None = None,
         fisher_diags: tuple[LoRAFastState, LoRAFastState] | None = None,
+        rank: int = 0,
+        world_size: int = 1,
     ) -> None:
-        """Инициализирует сессию обучения Этапа 1 или Этапа 2.
+        """Инициализирует сессию обучения Этапа 1 или Этапа 2 (single-process или DDP).
 
         Args:
             model: Модель ``MedAITTTModel``.
@@ -1227,12 +1334,23 @@ class TimeBudgetSessionRunner:
             work_dir: Директория для ``checkpoint.pt``, ``session.json`` и ``metrics.jsonl``.
             device: Целевое устройство выполнения.
             fisher_diags: Опциональные диагонали Фишера для Этапа 2.
+            rank: Индекс процесса DDP (``0`` для главного или одиночного процесса).
+            world_size: Число процессов DDP (``>= 1``).
         """
+        if isinstance(world_size, bool) or not isinstance(world_size, int) or world_size < 1:
+            raise ValueError(f"Параметр world_size должен быть int >= 1, получено: {world_size!r}")
+        if isinstance(rank, bool) or not isinstance(rank, int) or not 0 <= rank < world_size:
+            raise ValueError(f"Параметр rank должен лежать в [0, {world_size}), получено: {rank!r}")
+
         self.model = model
         self.sampler = sampler
         self.config = config
         self.work_dir = Path(work_dir)
         self.device = _resolve_device(model, device)
+        self.rank = rank
+        self.world_size = world_size
+        self.is_distributed = world_size > 1
+        self.is_main_process = rank == 0
         self.fisher_diags: tuple[LoRAFastState, LoRAFastState] | None = (
             None
             if fisher_diags is None
@@ -1248,10 +1366,14 @@ class TimeBudgetSessionRunner:
             torch.full((2,), _inv_softplus(config.init_eta_cal), dtype=torch.float32, device=self.device)
         )
         if config.stage == 1:
+            # На Этапе 1 log_eta_cal не участвует в лоссе, отключаем grad ради чистого DDP без find_unused_parameters.
+            self.log_eta_cal.requires_grad_(False)
             self.optimizer: torch.optim.AdamW = torch.optim.AdamW(
                 [{"params": list(model.parameters()), "lr": config.lr, "weight_decay": config.weight_decay, "lr_scale": 1.0}]
             )
         else:
+            _ensure_nonzero_residual_basis(model)
+            _configure_stage2_requires_grad(model)
             self.optimizer = build_stage2_optimizer(
                 model, self.log_eta_cal, lr=config.lr, weight_decay=config.weight_decay
             )
@@ -1259,8 +1381,41 @@ class TimeBudgetSessionRunner:
         self.scaler: torch.amp.GradScaler | None = (
             torch.amp.GradScaler("cuda", enabled=True) if self.use_amp else None
         )
+        self._step_module = _DDPStepModule(self.model, self.log_eta_cal)
+        if self.is_distributed:
+            device_ids = [self.device.index] if self.device.type == "cuda" else None
+            self.ddp_module: DDP | None = DDP(
+                self._step_module,
+                device_ids=device_ids,
+                find_unused_parameters=(config.stage == 2),
+            )
+        else:
+            self.ddp_module = None
         self.global_step: int = 0
         self.last_loss: float | None = None
+
+    def _barrier(self) -> None:
+        """Синхронизирует процессы DDP, если обучение распределённое."""
+        if self.is_distributed:
+            dist.barrier()
+
+    def _sync_should_stop(self, flag: bool) -> bool:
+        """Транслирует решение ``rank 0`` о завершении сессии по таймеру на все ранги."""
+        if not self.is_distributed:
+            return flag
+        tensor = torch.tensor([1 if flag else 0], dtype=torch.int64, device=self.device)
+        dist.broadcast(tensor, src=0)
+        return bool(tensor.item())
+
+    def _sync_metrics(self, values: list[float]) -> list[float]:
+        """Усредняет скалярные метрики по всем процессам DDP."""
+        if not self.is_distributed:
+            return values
+        dtype = torch.float64 if self.device.type == "cpu" else torch.float32
+        tensor = torch.tensor(values, dtype=dtype, device=self.device)
+        dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
+        tensor.div_(float(self.world_size))
+        return [float(item) for item in tensor.tolist()]
 
     @property
     def checkpoint_path(self) -> Path:
@@ -1313,27 +1468,13 @@ class TimeBudgetSessionRunner:
         self.global_step = int(ckpt["global_step"])
         self.last_loss = None if ckpt.get("last_loss") is None else float(ckpt["last_loss"])
         _restore_rng_states(ckpt["rng_states"])
-        self._truncate_metrics_before(self.global_step)
+        if self.is_main_process:
+            self._truncate_metrics_before(self.global_step)
+        self._barrier()
 
-    def save_checkpoint(self, status: str, elapsed_sec: float) -> dict[str, Any]:
-        """Атомарно сохраняет чекпоинт и ``session.json`` в UTF-8 без BOM."""
-        ckpt_payload: dict[str, Any] = {
-            "format_version": 1,
-            "config_fingerprint": self.config_fingerprint,
-            "model_config_fingerprint": self.model_config_fingerprint,
-            "total_steps": int(self.config.total_steps),
-            "stage": int(self.config.stage),
-            "run_seed": int(self.config.run_seed),
-            "global_step": int(self.global_step),
-            "last_loss": self.last_loss,
-            "model_state_dict": {k: v.detach().cpu() for k, v in self.model.state_dict().items()},
-            "log_eta_cal": self.log_eta_cal.detach().cpu(),
-            "optimizer_state_dict": self.optimizer.state_dict(),
-            "scaler_state_dict": self.scaler.state_dict() if self.scaler is not None else None,
-            "rng_states": _capture_rng_states(),
-        }
-        _atomic_torch_save(ckpt_payload, self.checkpoint_path)
-        summary: dict[str, Any] = {
+    def _build_session_summary(self, status: str, elapsed_sec: float) -> dict[str, Any]:
+        """Формирует сводный словарь ``session.json``."""
+        return {
             "status": status,
             "stage": int(self.config.stage),
             "global_step": int(self.global_step),
@@ -1346,9 +1487,32 @@ class TimeBudgetSessionRunner:
             "last_loss": self.last_loss,
             "device": str(self.device),
             "amp_enabled": self.use_amp,
+            "world_size": int(self.world_size),
             "updated_at_utc": datetime.now(timezone.utc).isoformat(),
         }
-        _atomic_write_json(summary, self.session_path)
+
+    def save_checkpoint(self, status: str, elapsed_sec: float) -> dict[str, Any]:
+        """Атомарно сохраняет чекпоинт и ``session.json`` в UTF-8 без BOM (только на ``rank 0``)."""
+        summary = self._build_session_summary(status, elapsed_sec)
+        if self.is_main_process:
+            ckpt_payload: dict[str, Any] = {
+                "format_version": 1,
+                "config_fingerprint": self.config_fingerprint,
+                "model_config_fingerprint": self.model_config_fingerprint,
+                "total_steps": int(self.config.total_steps),
+                "stage": int(self.config.stage),
+                "run_seed": int(self.config.run_seed),
+                "global_step": int(self.global_step),
+                "last_loss": self.last_loss,
+                "model_state_dict": {k: v.detach().cpu() for k, v in self.model.state_dict().items()},
+                "log_eta_cal": self.log_eta_cal.detach().cpu(),
+                "optimizer_state_dict": self.optimizer.state_dict(),
+                "scaler_state_dict": self.scaler.state_dict() if self.scaler is not None else None,
+                "rng_states": _capture_rng_states(),
+            }
+            _atomic_torch_save(ckpt_payload, self.checkpoint_path)
+            _atomic_write_json(summary, self.session_path)
+        self._barrier()
         return summary
 
     def _truncate_metrics_before(self, start_step: int) -> None:
@@ -1397,33 +1561,53 @@ class TimeBudgetSessionRunner:
         for group in self.optimizer.param_groups:
             group["lr"] = step_lr * float(group.get("lr_scale", 1.0))
 
+        self.model.train()
+        self.model.zero_grad(set_to_none=True)
+        self.optimizer.zero_grad(set_to_none=True)
+        params_to_clip = [
+            param for group in self.optimizer.param_groups for param in group["params"] if param.requires_grad
+        ]
+        active_scaler = self.scaler if self.use_amp else None
+        callable_mod: nn.Module = self._step_module if self.ddp_module is None else self.ddp_module
+
         if self.config.stage == 1:
             batch = self.sampler.sample_stage1_batch(
                 run_seed=self.config.run_seed,
                 global_step=self.global_step,
                 batch_size=self.config.batch_size,
                 mask_channel_prob=self.config.mask_channel_prob,
+                rank=self.rank,
+                world_size=self.world_size,
             )
-            m1 = run_stage1_step(
-                model=self.model,
-                batch=batch,
-                optimizer=self.optimizer,
-                scaler=self.scaler,
+            batch_dev = _batch_to_device(batch, self.device)
+            total_loss, jepa_loss, vic_loss, aux_loss = callable_mod(
+                1,
+                batch_dev=batch_dev,
                 modality_dropout_p=self.config.modality_dropout_p,
                 lambda_vic=self.config.lambda_vic,
                 lambda_aux=self.config.lambda_aux,
-                grad_clip_norm=self.config.grad_clip_norm,
-                device=self.device,
+                use_amp=self.use_amp,
             )
-            self.last_loss = m1.total_loss
+            _backward_clip_step(
+                total_loss, self.optimizer, params_to_clip, active_scaler, self.config.grad_clip_norm
+            )
+            avg_total, avg_jepa, avg_vic, avg_aux = self._sync_metrics(
+                [
+                    float(total_loss.detach().item()),
+                    float(jepa_loss.item()),
+                    float(vic_loss.item()),
+                    float(aux_loss.item()),
+                ]
+            )
+            self.last_loss = avg_total
             return {
                 "stage": 1,
                 "global_step": self.global_step,
-                "loss": m1.total_loss,
-                "jepa_loss": m1.jepa_loss,
-                "vicreg_loss": m1.vicreg_loss,
-                "aux_loss": m1.aux_loss,
-                "lr": m1.lr,
+                "loss": avg_total,
+                "jepa_loss": avg_jepa,
+                "vicreg_loss": avg_vic,
+                "aux_loss": avg_aux,
+                "lr": float(self.optimizer.param_groups[0]["lr"]),
             }
 
         cal_batch, eval_batch = self.sampler.sample_stage2_bilevel_batch(
@@ -1433,30 +1617,36 @@ class TimeBudgetSessionRunner:
             cal_len=self.config.cal_len,
             eval_len=self.config.eval_len,
             gap_steps=self.config.gap_steps,
+            rank=self.rank,
+            world_size=self.world_size,
         )
-        m2 = run_stage2_bilevel_step(
-            model=self.model,
-            cal_batch=cal_batch,
-            eval_batch=eval_batch,
-            optimizer=self.optimizer,
-            log_eta_cal=self.log_eta_cal,
+        cal_dev = _batch_to_device(cal_batch, self.device)
+        eval_dev = _batch_to_device(eval_batch, self.device)
+        eval_nll, eta_mean = callable_mod(
+            2,
+            cal_dev=cal_dev,
+            eval_dev=eval_dev,
             k_inner=self.config.k_inner,
-            scaler=self.scaler,
             fisher_diags=self.fisher_diags,
             beta_fisher=self.config.beta_fisher,
             gamma_ewc=self.config.gamma_ewc,
             max_frob_radius=self.config.max_frob_radius,
-            grad_clip_norm=self.config.grad_clip_norm,
-            device=self.device,
+            use_amp=self.use_amp,
         )
-        self.last_loss = m2.eval_nll
+        _backward_clip_step(
+            eval_nll, self.optimizer, params_to_clip, active_scaler, self.config.grad_clip_norm
+        )
+        avg_nll, avg_eta = self._sync_metrics(
+            [float(eval_nll.detach().item()), float(eta_mean.item())]
+        )
+        self.last_loss = avg_nll
         return {
             "stage": 2,
             "global_step": self.global_step,
-            "loss": m2.eval_nll,
-            "eval_nll": m2.eval_nll,
-            "eta_cal_mean": m2.eta_cal_mean,
-            "lr": m2.lr,
+            "loss": avg_nll,
+            "eval_nll": avg_nll,
+            "eta_cal_mean": avg_eta,
+            "lr": float(self.optimizer.param_groups[0]["lr"]),
         }
 
     def run(self, max_steps: int | None = None) -> dict[str, Any]:
@@ -1475,11 +1665,13 @@ class TimeBudgetSessionRunner:
             if max_steps is not None and steps_in_session >= max_steps:
                 return self.save_checkpoint("paused", time.monotonic() - start_time)
             elapsed = time.monotonic() - start_time
-            if elapsed >= budget_sec:
+            # Синхронизация таймера исключает расхождение рангов и зависание на barrier/all_reduce.
+            if self._sync_should_stop(elapsed >= budget_sec):
                 return self.save_checkpoint("time_budget_reached", elapsed)
 
             record = self._execute_one_step()
-            self._append_metrics(record)
+            if self.is_main_process:
+                self._append_metrics(record)
             self.global_step += 1
             steps_in_session += 1
             if self.global_step % self.config.checkpoint_every == 0:

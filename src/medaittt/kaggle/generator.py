@@ -754,10 +754,13 @@ if resume_src is None and target_stage == 2 and stage1_candidates:
         else ""
     )
     return f"""import json
+import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
 
 # Autopilot обновляет DEFAULT_MAX_HOURS прямо в ноутбуке перед push для fill-in сессий.
 DEFAULT_MAX_HOURS = {max_hours:.4f}
@@ -823,6 +826,7 @@ cmd = [
 {stage2_args_block}    '--checkpoint-every', '100',
     '--max-hours', str(effective_hours),
     '--steps', '{train_steps}',
+    '--nproc', 'auto',
     *init_from_args,
 ]
 print('Running slot {slot_slug}:', cmd)
@@ -978,10 +982,13 @@ def _eval_worker_cell(
         )
 
     return f"""import json
+import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
 
 _REGIME_BY_DS = {_EVAL_REGIME_BY_DATASET_ID!r}
 

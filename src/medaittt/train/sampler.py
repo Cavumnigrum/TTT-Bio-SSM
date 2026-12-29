@@ -24,6 +24,20 @@ def _require_nonneg_int(name: str, value: int) -> None:
         raise ValueError(f"Параметр {name} должен быть целым числом >= 0, получено: {value!r}")
 
 
+def _validate_rank_slice(batch_size: int, rank: int, world_size: int) -> tuple[int, int]:
+    """Валидирует параметры шардинга глобального батча и возвращает диапазон ``[lo, hi)``."""
+    _require_positive_int("world_size", world_size)
+    if isinstance(rank, bool) or not isinstance(rank, int) or not 0 <= rank < world_size:
+        raise ValueError(f"Параметр rank должен лежать в [0, {world_size}), получено: {rank!r}")
+    if batch_size % world_size != 0:
+        raise ValueError(
+            f"batch_size ({batch_size}) должен нацело делиться на world_size ({world_size})."
+        )
+    local_bs = batch_size // world_size
+    lo = rank * local_bs
+    return lo, lo + local_bs
+
+
 def _derive_seed(run_seed: int, stage_tag: str, global_step: int) -> int:
     """Детерминированно преобразует ``(run_seed, stage_tag, global_step)`` в 64-битное зерно."""
     if isinstance(run_seed, bool) or not isinstance(run_seed, int):
@@ -142,22 +156,31 @@ class DeterministicShardSampler:
         global_step: int,
         batch_size: int,
         mask_channel_prob: float = 0.3,
+        *,
+        rank: int = 0,
+        world_size: int = 1,
     ) -> TokenBatch:
         """Сэмплирует воспроизводимый батч Этапа 1 без мутации внутреннего или глобального RNG.
+
+        При ``world_size > 1`` прокручивает ГСЧ для всего глобального батча, но читает с диска
+        только срез текущего ``rank``, сохраняя побитовую эквивалентность однопроцессному запуску.
 
         Args:
             run_seed: Зерно эксперимента.
             global_step: Глобальный номер шага обучения (``>= 0``).
-            batch_size: Число сегментов в батче (``>= 1``).
+            batch_size: Глобальное число сегментов в батче (``>= 1``, кратно ``world_size``).
             mask_channel_prob: Вероятность случайного маскирования канала в ``[0.0, 1.0]``.
+            rank: Индекс текущего процесса DDP (``0 <= rank < world_size``).
+            world_size: Число процессов DDP (``>= 1``).
 
         Returns:
-            Батчированный ``TokenBatch`` с формами ``(batch_size, seq_len, ...)``.
+            Батчированный ``TokenBatch`` с формами ``(batch_size // world_size, seq_len, ...)``.
 
         Raises:
-            ValueError: Если параметры батча или вероятности маскирования некорректны.
+            ValueError: Если параметры батча, DDP-среза или вероятности маскирования некорректны.
         """
         _require_positive_int("batch_size", batch_size)
+        lo, hi = _validate_rank_slice(batch_size, rank, world_size)
         if (
             isinstance(mask_channel_prob, bool)
             or not isinstance(mask_channel_prob, (int, float))
@@ -169,14 +192,19 @@ class DeterministicShardSampler:
             )
 
         rng = np.random.default_rng(_derive_seed(run_seed, "stage1", global_step))
+        prob = float(mask_channel_prob)
         items: list[TokenBatch] = []
         n_subjects = len(self._subjects)
-        for _ in range(batch_size):
+        for idx in range(batch_size):
             reader_idx, entry = self._subjects[int(rng.integers(0, n_subjects))]
             max_start = entry.n_tokens - self.seq_len
             start = int(rng.integers(0, max_start + 1)) if max_start > 0 else 0
-            window = self.readers[reader_idx].read_window(entry.subject_idx, start, self.seq_len)
-            items.append(_apply_channel_mask(window, rng, float(mask_channel_prob)))
+            if lo <= idx < hi:
+                window = self.readers[reader_idx].read_window(entry.subject_idx, start, self.seq_len)
+                items.append(_apply_channel_mask(window, rng, prob))
+            elif prob != 0.0:
+                # Холостая выборка сохраняет идентичный поток ГСЧ для последующих рангов.
+                rng.random((self.seq_len, NUM_CHANNELS))
         return stack_token_batches(items)
 
     def sample_stage2_bilevel_batch(
@@ -187,6 +215,9 @@ class DeterministicShardSampler:
         cal_len: int,
         eval_len: int,
         gap_steps: int = 12,
+        *,
+        rank: int = 0,
+        world_size: int = 1,
     ) -> tuple[TokenBatch, TokenBatch]:
         """Сэмплирует хронологические пары ``(cal_batch, eval_batch)`` с защитным зазором.
 
@@ -196,18 +227,21 @@ class DeterministicShardSampler:
         Args:
             run_seed: Зерно эксперимента.
             global_step: Глобальный номер шага мета-обучения (``>= 0``).
-            batch_size: Число пар в батче (``>= 1``).
+            batch_size: Глобальное число пар в батче (``>= 1``, кратно ``world_size``).
             cal_len: Длина калибровочного сегмента ``T_cal`` в макро-токенах.
             eval_len: Длина оценочного сегмента ``T_eval`` в макро-токенах.
             gap_steps: Число пропускаемых токенов между ``T_cal`` и ``T_eval``.
+            rank: Индекс текущего процесса DDP (``0 <= rank < world_size``).
+            world_size: Число процессов DDP (``>= 1``).
 
         Returns:
-            Кортеж ``(cal_batch, eval_batch)`` с формами ``(B, cal_len, ...)`` и ``(B, eval_len, ...)``.
+            Кортеж ``(cal_batch, eval_batch)`` локального среза размера ``batch_size // world_size``.
 
         Raises:
             ValueError: Если нет ни одного субъекта достаточной длины или параметры некорректны.
         """
         _require_positive_int("batch_size", batch_size)
+        lo, hi = _validate_rank_slice(batch_size, rank, world_size)
         _require_positive_int("cal_len", cal_len)
         _require_positive_int("eval_len", eval_len)
         _require_nonneg_int("gap_steps", gap_steps)
@@ -224,13 +258,14 @@ class DeterministicShardSampler:
         cal_items: list[TokenBatch] = []
         eval_items: list[TokenBatch] = []
         n_eligible = len(eligible)
-        for _ in range(batch_size):
+        for idx in range(batch_size):
             reader_idx, entry = eligible[int(rng.integers(0, n_eligible))]
             max_start = entry.n_tokens - total_len
             start = int(rng.integers(0, max_start + 1)) if max_start > 0 else 0
-            reader = self.readers[reader_idx]
-            cal_items.append(reader.read_window(entry.subject_idx, start, cal_len))
-            eval_items.append(
-                reader.read_window(entry.subject_idx, start + cal_len + gap_steps, eval_len)
-            )
+            if lo <= idx < hi:
+                reader = self.readers[reader_idx]
+                cal_items.append(reader.read_window(entry.subject_idx, start, cal_len))
+                eval_items.append(
+                    reader.read_window(entry.subject_idx, start + cal_len + gap_steps, eval_len)
+                )
         return stack_token_batches(cal_items), stack_token_batches(eval_items)
