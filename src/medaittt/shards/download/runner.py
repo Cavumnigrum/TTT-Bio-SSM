@@ -254,9 +254,7 @@ def download_and_compile_dataset(
         adapter = TolifeCopdAdapter(tabular_dir, dt_target_sec=dt_sec)
     elif dataset_key == "vitaldb":
         n_cases = 200 if eff_max is None else eff_max
-        # Очищаем только скомпилированные таблицы, сохраняя кэш скачанных треков api/tracks/.
-        if tabular_dir.exists():
-            shutil.rmtree(tabular_dir, ignore_errors=True)
+        # fetch_and_convert_vitaldb сам чистит лишние кейсы и переиспользует готовые parquet/waves.npz.
         fetch_and_convert_vitaldb(
             cache_root / "api",
             tabular_dir,
@@ -291,6 +289,7 @@ def download_and_compile_dataset(
             zip_path,
             max_subjects=eff_max,
             bin_dt_sec=300.0 if dt_sec is None else dt_sec,
+            repair_url=_STANFORD_PHASE2_URL,
         )
     elif dataset_key == "perheart":
         med_zip = dl(_PERHEART_MEDICAL_URL, cache_root / "medical.zip")

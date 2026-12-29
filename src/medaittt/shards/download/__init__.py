@@ -28,8 +28,10 @@ from medaittt.shards.download.transport import (
     UrlDownloadFn,
     download_https_file,
     fetch_https_bytes,
+    repair_zip_member_by_name,
     safe_extract_zip,
     validate_https_url,
+    verify_and_repair_zip,
 )
 
 __all__ = [
@@ -56,6 +58,8 @@ __all__ = [
     "format_dataset_catalog",
     "prepare_cinc2019_psv",
     "read_edf_signals",
+    "repair_zip_member_by_name",
     "safe_extract_zip",
     "validate_https_url",
+    "verify_and_repair_zip",
 ]

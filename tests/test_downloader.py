@@ -737,3 +737,123 @@ def test_stanford_phase2_streaming_handles_blank_first_line_and_nonfitbit_schema
             write_events=False,
             download_fn=lambda _url, dst: (dst.write_bytes(evil_zip.read_bytes()) and dst) or dst,
         )
+
+
+def test_verify_and_repair_zip_heals_zero_hole_via_http_range(tmp_path: Path) -> None:
+    """Точечный HTTP Range-ремонт лечит нулевую дыру (Bad CRC-32 + Bad magic) без перекачивания архива."""
+    import json
+    from medaittt.shards.download import StanfordPhase2StreamingAdapter, verify_and_repair_zip
+
+    clean_zip = tmp_path / "clean_phase2.zip"
+    with zipfile.ZipFile(clean_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for i in range(1, 5):
+            pid = f"P10000{i}"
+            # Достаточный объём текста гарантирует нетривиальный deflate-блок для теста дыры.
+            rows = ["", "datetime,heartrate"] + [
+                f"2027-11-06 {m // 60:02d}:{m % 60:02d}:00,{60 + (m + i) % 35}" for m in range(300)
+            ]
+            zf.writestr(f"COVID-19-Phase2-Wearables/{pid}/Orig_Fitbit_HR.csv", "\n".join(rows) + "\n")
+
+    clean_bytes = clean_zip.read_bytes()
+    with zipfile.ZipFile(clean_zip, "r") as zf:
+        infos = sorted(zf.infolist(), key=lambda item: item.header_offset)
+        assert len(infos) == 4
+        hole_start = infos[1].header_offset - 16
+        hole_end = infos[2].header_offset + 64
+
+    corrupt_zip = tmp_path / "corrupt_phase2.zip"
+    corrupt_buf = bytearray(clean_bytes)
+    corrupt_buf[hole_start:hole_end] = b"\x00" * (hole_end - hole_start)
+    corrupt_zip.write_bytes(bytes(corrupt_buf))
+    url = "https://example.com/COVID-19-Phase2-Wearables.zip"
+    corrupt_zip.with_name(f"{corrupt_zip.name}.complete.json").write_text(
+        json.dumps({"url": url, "size_bytes": len(clean_bytes)}),
+        encoding="utf-8",
+    )
+
+    seen_ranges: list[tuple[int, int]] = []
+
+    def _range_opener(req: object, timeout: float = 60.0) -> _FakeHttpResponse:
+        _ = timeout
+        rng_hdr = str(req.headers.get("Range"))  # type: ignore[union-attr]
+        assert rng_hdr.startswith("bytes=")
+        s_str, e_str = rng_hdr[6:].split("-", 1)
+        start, end = int(s_str), int(e_str)
+        seen_ranges.append((start, end))
+        slice_bytes = clean_bytes[start : end + 1]
+        return _FakeHttpResponse(
+            206,
+            {
+                "Content-Length": str(len(slice_bytes)),
+                "Content-Range": f"bytes {start}-{end}/{len(clean_bytes)}",
+            },
+            slice_bytes,
+        )
+
+    repaired_spans = verify_and_repair_zip(corrupt_zip, show_progress=False, opener=_range_opener)
+    assert repaired_spans >= 1
+    assert len(seen_ranges) >= 1
+    total_fetched = sum(e - s + 1 for s, e in seen_ranges)
+    assert total_fetched < len(clean_bytes)
+
+    adapter = StanfordPhase2StreamingAdapter(corrupt_zip, repair_url=url, opener=_range_opener)
+    subjects = [stream.subject_id for stream, _events in adapter.iter_subjects()]
+    assert subjects == ["P100001", "P100002", "P100003", "P100004"]
+
+
+def test_vitaldb_wave_parser_handles_trailing_explicit_timestamp_and_reuses_tabular(tmp_path: Path) -> None:
+    """Парсер VitalDB обрабатывает явную финальную метку, ресинк после паузы и кэширует tabular."""
+    from medaittt.shards.download.converters import (
+        _parse_vitaldb_snuadc_wave,
+        fetch_and_convert_vitaldb,
+    )
+
+    lines = ["Time,SNUADC/PLETH", "0,10.0", "0.002,20.0"]
+    lines.extend(f",{30.0 + (i % 5):.1f}" for i in range(2, 5000))
+    # Явная финальная метка (как в реальных SNUADC/*) + ресинк после паузы монитора.
+    lines.extend(["10.0,", "20.0,55.0", ",56.0", "20.004,"])
+    raw_gz = gzip.compress(("\n".join(lines) + "\n").encode("utf-8"))
+    t0_sec, wave = _parse_vitaldb_snuadc_wave(raw_gz, target_fs_hz=32.0)
+    assert math.isclose(t0_sec, 0.0, abs_tol=1e-6)
+    assert wave.shape[0] >= int(20.0 * 32.0)
+    assert math.isclose(float(wave[0]), 28.0, abs_tol=4.5)
+    assert math.isclose(float(wave[int(20.0 * 32.0)]), 55.5, abs_tol=1e-3)
+
+    # Проверяем переиспользование валидных parquet/waves.npz и очистку лишнего кейса при сжатии лимита.
+    cases_csv = "caseid,subjectid\n1,10\n2,20\n"
+    trks_csv = (
+        "caseid,tname,tid\n"
+        "1,Solar8000/HR,h1\n1,Solar8000/PLETH_SPO2,s1\n1,Solar8000/ART_MBP,m1\n1,SNUADC/PLETH,p1\n"
+        "2,Solar8000/HR,h2\n2,Solar8000/PLETH_SPO2,s2\n2,Solar8000/ART_MBP,m2\n2,SNUADC/PLETH,p2\n"
+    )
+    hr = gzip.compress(b"Time,Solar8000/HR\n0,70\n30,72\n60,74\n")
+    sp = gzip.compress(b"Time,Solar8000/PLETH_SPO2\n0,98\n30,98\n60,97\n")
+    mb = gzip.compress(b"Time,Solar8000/ART_MBP\n0,85\n30,84\n60,83\n")
+    blobs = {
+        "https://api.vitaldb.net/cases": gzip.compress(cases_csv.encode("utf-8")),
+        "https://api.vitaldb.net/trks": gzip.compress(trks_csv.encode("utf-8")),
+        "https://api.vitaldb.net/h1": hr,
+        "https://api.vitaldb.net/s1": sp,
+        "https://api.vitaldb.net/m1": mb,
+        "https://api.vitaldb.net/p1": raw_gz,
+        "https://api.vitaldb.net/h2": hr,
+        "https://api.vitaldb.net/s2": sp,
+        "https://api.vitaldb.net/m2": mb,
+        "https://api.vitaldb.net/p2": raw_gz,
+    }
+    api_dir = tmp_path / "v_api"
+    tab_dir = tmp_path / "v_tab"
+    fetch_and_convert_vitaldb(api_dir, tab_dir, fetch_bytes_fn=lambda u: blobs[u], max_subjects=2, include_waves=True, max_workers=2)
+    c1_pq = tab_dir / "case_0001.parquet"
+    c1_npz = tab_dir / "case_0001.waves.npz"
+    assert c1_pq.is_file() and c1_npz.is_file()
+    assert (tab_dir / "case_0002.parquet").is_file()
+    mtime_before = c1_pq.stat().st_mtime_ns
+    npz_mtime_before = c1_npz.stat().st_mtime_ns
+
+    # При уменьшении max_subjects до 1 кейс 1 переиспользуется без перезаписи, а кейс 2 удаляется.
+    fetch_and_convert_vitaldb(api_dir, tab_dir, fetch_bytes_fn=lambda u: blobs[u], max_subjects=1, include_waves=True, max_workers=2)
+    assert c1_pq.stat().st_mtime_ns == mtime_before
+    assert c1_npz.stat().st_mtime_ns == npz_mtime_before
+    assert not (tab_dir / "case_0002.parquet").exists()
+    assert not (tab_dir / "case_0002.waves.npz").exists()

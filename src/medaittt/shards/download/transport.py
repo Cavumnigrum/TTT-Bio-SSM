@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -12,18 +13,25 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path, PurePosixPath
 from typing import Any
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 UrlDownloadFn = Callable[[str, Path], Path]
 BytesFetchFn = Callable[[str], bytes]
 
 _RETRYABLE_HTTP_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 _USER_AGENT: str = "MedAITTT-Downloader/0.1"
-_CLOCK_SAFE_DATASETS: str = "wildppg, vitaldb, tolife_copd, stanford_covid, perheart"
+_CLOCK_SAFE_DATASETS: str = "wildppg, vitaldb, tolife_copd, stanford_covid, stanford_covid_phase2, perheart"
 _CONTENT_RANGE_TOTAL_RE: re.Pattern[str] = re.compile(r"bytes\s+(?:\d+-\d+|\*)/(\d+)", re.IGNORECASE)
 _PROGRESS_INTERVAL_SEC: float = 0.5
+_PERIODIC_FSYNC_BYTES: int = 16 * 1024 * 1024
+_ZIP_LOCAL_MAGIC: bytes = b"PK\x03\x04"
 
 
 def validate_https_url(url: str) -> None:
@@ -170,17 +178,45 @@ def _parse_expected_sizes(
     return stream_bytes, total_bytes
 
 
-def _print_progress(name: str, current_bytes: int, total_bytes: int | None, *, final: bool = False) -> None:
-    """Печатает компактный однострочный прогресс скачивания в ``stderr``."""
+def _print_progress(
+    name: str,
+    current_bytes: int,
+    total_bytes: int | None,
+    *,
+    final: bool = False,
+    tag: str = "download",
+) -> None:
+    """Печатает компактный однострочный прогресс скачивания/ремонта в ``stderr``."""
     cur_mb = current_bytes / (1024.0 * 1024.0)
     if total_bytes is not None and total_bytes > 0:
         tot_mb = total_bytes / (1024.0 * 1024.0)
         pct = min(100.0, 100.0 * current_bytes / total_bytes)
-        line = f"\r[download] {name}: {cur_mb:.1f} / {tot_mb:.1f} MB ({pct:.1f}%)"
+        line = f"\r[{tag}] {name}: {cur_mb:.1f} / {tot_mb:.1f} MB ({pct:.1f}%)"
     else:
-        line = f"\r[download] {name}: {cur_mb:.1f} MB"
+        line = f"\r[{tag}] {name}: {cur_mb:.1f} MB"
     sys.stderr.write(line + ("\n" if final else ""))
     sys.stderr.flush()
+
+
+@contextlib.contextmanager
+def _exclusive_download_lock(target: Path) -> Iterator[None]:
+    """Сериализует параллельные загрузки одного и того же файла через ``<target>.lock``."""
+    lock_path = target.with_name(f"{target.name}.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as lock_handle:
+        if os.name == "nt":
+            lock_handle.seek(0)
+            msvcrt.locking(lock_handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                lock_handle.seek(0)
+                msvcrt.locking(lock_handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
 
 
 def _stream_response_to_part(
@@ -193,9 +229,10 @@ def _stream_response_to_part(
     total_bytes: int | None,
     show_progress: bool,
 ) -> int:
-    """Потоково записывает тело HTTP-ответа в ``.part`` файл с ``fsync`` и возвращает число байт."""
+    """Потоково записывает тело HTTP-ответа в ``.part`` с периодическим ``fsync`` каждые 16 MiB."""
     mode = "ab" if append else "wb"
     bytes_read = 0
+    since_fsync = 0
     base_offset = initial_offset if append else 0
     last_report = 0.0
     display_name = part_path.name[:-5] if part_path.name.endswith(".part") else part_path.name
@@ -205,7 +242,14 @@ def _stream_response_to_part(
             if not chunk:
                 break
             handle.write(chunk)
-            bytes_read += len(chunk)
+            chunk_len = len(chunk)
+            bytes_read += chunk_len
+            since_fsync += chunk_len
+            # Периодический fsync предотвращает обнулённые 1 MiB блоки при аварийном сбое/рестарте.
+            if since_fsync >= _PERIODIC_FSYNC_BYTES:
+                handle.flush()
+                os.fsync(handle.fileno())
+                since_fsync = 0
             if show_progress:
                 now = time.monotonic()
                 if now - last_report >= _PROGRESS_INTERVAL_SEC:
@@ -309,83 +353,86 @@ def download_https_file(
         raise ValueError(f"max_segments должен быть >= 1, получено: {max_segments}.")
 
     target.parent.mkdir(parents=True, exist_ok=True)
-    part_path = target.with_name(f"{target.name}.part")
-    # Мигрируем ранее недокачанный файл без .complete.json в .part, чтобы не терять трафик.
-    if target.is_file() and target.stat().st_size > 0 and not part_path.is_file():
-        os.replace(target, part_path)
+    with _exclusive_download_lock(target):
+        if _is_complete_cached(target):
+            return target
+        part_path = target.with_name(f"{target.name}.part")
+        # Мигрируем ранее недокачанный файл без .complete.json в .part, чтобы не терять трафик.
+        if target.is_file() and target.stat().st_size > 0 and not part_path.is_file():
+            os.replace(target, part_path)
 
-    stall_attempts = 0
-    last_exc: BaseException | None = None
+        stall_attempts = 0
+        last_exc: BaseException | None = None
 
-    for _segment in range(max_segments):
-        offset = part_path.stat().st_size if part_path.is_file() else 0
-        headers = {"Range": f"bytes={offset}-"} if offset > 0 else {}
-        try:
-            with _open_https(url, timeout_sec, headers=headers, opener=opener) as resp:
-                status = int(getattr(resp, "status", 200))
-                resp_headers = getattr(resp, "headers", None)
-                expected_stream, expected_total = _parse_expected_sizes(resp_headers, status, offset)
-                append = offset > 0 and status == 206
-                bytes_read = _stream_response_to_part(
-                    resp,
-                    part_path,
-                    append=append,
-                    chunk_size=chunk_size,
-                    initial_offset=offset,
-                    total_bytes=expected_total,
-                    show_progress=show_progress,
-                )
-            current_size = part_path.stat().st_size if part_path.is_file() else 0
-            truncated_stream = expected_stream is not None and bytes_read < expected_stream
-            truncated_total = expected_total is not None and current_size < expected_total
-            if truncated_stream or truncated_total:
-                last_exc = ConnectionError(
-                    f"Преждевременный обрыв потока: получено {current_size} из {expected_total} байт"
-                )
-                if current_size > offset:
+        for _segment in range(max_segments):
+            offset = part_path.stat().st_size if part_path.is_file() else 0
+            headers = {"Range": f"bytes={offset}-"} if offset > 0 else {}
+            try:
+                with _open_https(url, timeout_sec, headers=headers, opener=opener) as resp:
+                    status = int(getattr(resp, "status", 200))
+                    resp_headers = getattr(resp, "headers", None)
+                    expected_stream, expected_total = _parse_expected_sizes(resp_headers, status, offset)
+                    append = offset > 0 and status == 206
+                    bytes_read = _stream_response_to_part(
+                        resp,
+                        part_path,
+                        append=append,
+                        chunk_size=chunk_size,
+                        initial_offset=offset,
+                        total_bytes=expected_total,
+                        show_progress=show_progress,
+                    )
+                current_size = part_path.stat().st_size if part_path.is_file() else 0
+                truncated_stream = expected_stream is not None and bytes_read < expected_stream
+                truncated_total = expected_total is not None and current_size < expected_total
+                if truncated_stream or truncated_total:
+                    last_exc = ConnectionError(
+                        f"Преждевременный обрыв потока: получено {current_size} из {expected_total} байт"
+                    )
+                    if current_size > offset:
+                        stall_attempts = 0
+                        time.sleep(0.2)
+                        continue
+                    stall_attempts += 1
+                    if stall_attempts >= max_retries:
+                        break
+                    time.sleep(min(2.0 ** (stall_attempts - 1), 4.0))
+                    continue
+
+                if show_progress:
+                    _print_progress(target.name, current_size, expected_total or current_size, final=True)
+                os.replace(part_path, target)
+                _write_complete_marker(target, url, current_size)
+                return target
+            except urllib.error.HTTPError as exc:
+                wrapped = _wrap_ssl_error(url, exc)
+                if wrapped is not None:
+                    raise wrapped from exc
+                if exc.code == 416:
+                    action = _handle_range_416(exc, part_path, target, url, offset, timeout_sec, opener)
+                    if action == "done":
+                        return target
+                    stall_attempts = 0
+                    continue
+                last_exc = exc
+                if exc.code not in _RETRYABLE_HTTP_CODES:
+                    raise RuntimeError(f"HTTP {exc.code} при скачивании {url}: {exc.reason}") from exc
+                stall_attempts += 1
+            except (ssl.SSLCertVerificationError, urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+                wrapped = _wrap_ssl_error(url, exc)
+                if wrapped is not None:
+                    raise wrapped from exc
+                last_exc = exc
+                new_size = part_path.stat().st_size if part_path.is_file() else 0
+                if new_size > offset:
                     stall_attempts = 0
                     time.sleep(0.2)
                     continue
                 stall_attempts += 1
-                if stall_attempts >= max_retries:
-                    break
-                time.sleep(min(2.0 ** (stall_attempts - 1), 4.0))
-                continue
 
-            if show_progress:
-                _print_progress(target.name, current_size, expected_total or current_size, final=True)
-            os.replace(part_path, target)
-            _write_complete_marker(target, url, current_size)
-            return target
-        except urllib.error.HTTPError as exc:
-            wrapped = _wrap_ssl_error(url, exc)
-            if wrapped is not None:
-                raise wrapped from exc
-            if exc.code == 416:
-                action = _handle_range_416(exc, part_path, target, url, offset, timeout_sec, opener)
-                if action == "done":
-                    return target
-                stall_attempts = 0
-                continue
-            last_exc = exc
-            if exc.code not in _RETRYABLE_HTTP_CODES:
-                raise RuntimeError(f"HTTP {exc.code} при скачивании {url}: {exc.reason}") from exc
-            stall_attempts += 1
-        except (ssl.SSLCertVerificationError, urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
-            wrapped = _wrap_ssl_error(url, exc)
-            if wrapped is not None:
-                raise wrapped from exc
-            last_exc = exc
-            new_size = part_path.stat().st_size if part_path.is_file() else 0
-            if new_size > offset:
-                stall_attempts = 0
-                time.sleep(0.2)
-                continue
-            stall_attempts += 1
-
-        if stall_attempts >= max_retries:
-            break
-        time.sleep(min(2.0 ** (stall_attempts - 1), 4.0))
+            if stall_attempts >= max_retries:
+                break
+            time.sleep(min(2.0 ** (stall_attempts - 1), 4.0))
 
     raise RuntimeError(
         f"Не удалось полностью скачать {url} (stalls={stall_attempts}, max_segments={max_segments}): {last_exc}"
@@ -454,6 +501,202 @@ def _validate_zip_member_path(raw_name: str, dest_resolved: Path) -> Path:
     return candidate
 
 
+def _read_cached_source_url(zip_path: Path) -> str | None:
+    """Читает исходный HTTPS URL из маркера ``<zip_path>.complete.json`` при его наличии."""
+    marker = _complete_marker_path(zip_path)
+    if not marker.is_file():
+        return None
+    try:
+        meta = json.loads(marker.read_text(encoding="utf-8"))
+        url = meta.get("url")
+        return str(url) if isinstance(url, str) and url.strip() else None
+    except (OSError, json.JSONDecodeError, ValueError, TypeError):
+        return None
+
+
+def _find_corrupt_zip_spans(zip_path: Path) -> tuple[list[tuple[int, int]], list[zipfile.ZipInfo]]:
+    """Находит байтовые интервалы записей ZIP с нарушенным заголовком ``PK\\x03\\x04``."""
+    file_size = zip_path.stat().st_size
+    bad_positions: list[int] = []
+    with zip_path.open("rb") as raw, zipfile.ZipFile(zip_path, mode="r") as archive:
+        infos = sorted(archive.infolist(), key=lambda item: item.header_offset)
+        for idx, info in enumerate(infos):
+            off = int(info.header_offset)
+            if off < 0 or off + 4 > file_size:
+                bad_positions.append(idx)
+                continue
+            raw.seek(off)
+            if raw.read(4) != _ZIP_LOCAL_MAGIC:
+                bad_positions.append(idx)
+
+    if not bad_positions:
+        return [], []
+
+    # Группируем соседние плохие записи и захватываем предыдущую (чей хвост мог быть задет дырой).
+    raw_spans: list[tuple[int, int]] = []
+    affected_indices: set[int] = set()
+    run_start = bad_positions[0]
+    run_end = bad_positions[0]
+    for pos in bad_positions[1:]:
+        if pos <= run_end + 1:
+            run_end = pos
+        else:
+            s_idx = max(0, run_start - 1)
+            b_start = int(infos[s_idx].header_offset)
+            b_end = int(infos[run_end + 1].header_offset) - 1 if run_end + 1 < len(infos) else file_size - 1
+            raw_spans.append((b_start, max(b_start, b_end)))
+            affected_indices.update(range(s_idx, run_end + 1))
+            run_start = pos
+            run_end = pos
+    s_idx = max(0, run_start - 1)
+    b_start = int(infos[s_idx].header_offset)
+    b_end = int(infos[run_end + 1].header_offset) - 1 if run_end + 1 < len(infos) else file_size - 1
+    raw_spans.append((b_start, max(b_start, b_end)))
+    affected_indices.update(range(s_idx, run_end + 1))
+
+    merged: list[tuple[int, int]] = []
+    for b_start, b_end in sorted(raw_spans):
+        if merged and b_start <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b_end))
+        else:
+            merged.append((b_start, b_end))
+    return merged, [infos[i] for i in sorted(affected_indices)]
+
+
+def _patch_file_range_https(
+    target: Path,
+    url: str,
+    byte_start: int,
+    byte_end: int,
+    *,
+    timeout_sec: float = 60.0,
+    max_retries: int = 3,
+    show_progress: bool = True,
+    opener: Callable[..., Any] | None = None,
+) -> None:
+    """Точечно перезаписывает байтовый диапазон ``[byte_start, byte_end]`` через HTTP 206."""
+    validate_https_url(url)
+    expected_len = byte_end - byte_start + 1
+    last_exc: BaseException | None = None
+    for attempt in range(max_retries):
+        try:
+            headers = {"Range": f"bytes={byte_start}-{byte_end}"}
+            with _open_https(url, timeout_sec, headers=headers, opener=opener) as resp:
+                status = int(getattr(resp, "status", 0))
+                if status != 206:
+                    raise RuntimeError(f"Ожидался HTTP 206 при Range-ремонте {url}, получено {status}.")
+                written = 0
+                last_report = 0.0
+                with target.open("r+b") as dst:
+                    dst.seek(byte_start)
+                    while written < expected_len:
+                        chunk = resp.read(min(1024 * 1024, expected_len - written))
+                        if not chunk:
+                            break
+                        dst.write(chunk)
+                        written += len(chunk)
+                        if show_progress:
+                            now = time.monotonic()
+                            if now - last_report >= _PROGRESS_INTERVAL_SEC:
+                                _print_progress(target.name, written, expected_len, tag="zip-repair")
+                                last_report = now
+                    dst.flush()
+                    os.fsync(dst.fileno())
+                if written != expected_len:
+                    raise ConnectionError(
+                        f"Неполный Range-патч {target.name}: {written} из {expected_len} байт."
+                    )
+                if show_progress:
+                    _print_progress(target.name, written, expected_len, final=True, tag="zip-repair")
+                return
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, RuntimeError) as exc:
+            wrapped = _wrap_ssl_error(url, exc)
+            if wrapped is not None:
+                raise wrapped from exc
+            last_exc = exc
+            if attempt + 1 >= max_retries:
+                break
+            time.sleep(min(2.0**attempt, 4.0))
+    raise RuntimeError(f"Не удалось восстановить диапазон {byte_start}-{byte_end} из {url}: {last_exc}") from last_exc
+
+
+def verify_and_repair_zip(
+    zip_path: Path,
+    *,
+    repair_url: str | None = None,
+    timeout_sec: float = 60.0,
+    show_progress: bool = True,
+    opener: Callable[..., Any] | None = None,
+) -> int:
+    """Проверяет заголовки ``PK\\x03\\x04`` и точечно чинит повреждённые дыры по HTTP ``Range``."""
+    target = Path(zip_path)
+    spans, affected_infos = _find_corrupt_zip_spans(target)
+    if not spans:
+        return 0
+    eff_url = repair_url or _read_cached_source_url(target)
+    if not eff_url:
+        raise zipfile.BadZipFile(
+            f"Обнаружено {len(spans)} повреждённых участков ZIP в {target}, но исходный HTTPS URL неизвестен."
+        )
+    with _exclusive_download_lock(target):
+        for b_start, b_end in spans:
+            _patch_file_range_https(
+                target,
+                eff_url,
+                b_start,
+                b_end,
+                timeout_sec=timeout_sec,
+                show_progress=show_progress,
+                opener=opener,
+            )
+    # Повторная проверка CRC-32 гарантирует целостность всех затронутых записей после патча.
+    with zipfile.ZipFile(target, mode="r") as check_zf:
+        for info in affected_infos:
+            if info.is_dir():
+                continue
+            with check_zf.open(info, mode="r") as stream:
+                while stream.read(1024 * 256):
+                    continue
+    return len(spans)
+
+
+def repair_zip_member_by_name(
+    zip_path: Path,
+    member_name: str,
+    *,
+    repair_url: str | None = None,
+    timeout_sec: float = 60.0,
+    show_progress: bool = True,
+    opener: Callable[..., Any] | None = None,
+) -> bool:
+    """Точечно восстанавливает один член ZIP по HTTP ``Range`` при скрытом сбое ``CRC-32``."""
+    target = Path(zip_path)
+    eff_url = repair_url or _read_cached_source_url(target)
+    if not eff_url:
+        return False
+    file_size = target.stat().st_size
+    with zipfile.ZipFile(target, mode="r") as archive:
+        infos = sorted(archive.infolist(), key=lambda item: item.header_offset)
+        pos = next((i for i, item in enumerate(infos) if item.filename == member_name), None)
+        if pos is None:
+            return False
+        b_start = int(infos[pos].header_offset)
+        b_end = int(infos[pos + 1].header_offset) - 1 if pos + 1 < len(infos) else file_size - 1
+    if b_end < b_start:
+        return False
+    with _exclusive_download_lock(target):
+        _patch_file_range_https(
+            target,
+            eff_url,
+            b_start,
+            b_end,
+            timeout_sec=timeout_sec,
+            show_progress=show_progress,
+            opener=opener,
+        )
+    return True
+
+
 def safe_extract_zip(
     zip_path: Path,
     dest_dir: Path,
@@ -473,13 +716,15 @@ def safe_extract_zip(
     Raises:
         ValueError: При обнаружении небезопасного пути (Zip Slip) или симлинка.
     """
+    src_zip = Path(zip_path)
+    verify_and_repair_zip(src_zip, show_progress=False)
     dest = Path(dest_dir)
     dest.mkdir(parents=True, exist_ok=True)
     dest_resolved = dest.resolve()
     ext_filter = None if allow_extensions is None else {ext.lower() for ext in allow_extensions}
     extracted: list[Path] = []
 
-    with zipfile.ZipFile(zip_path, mode="r") as archive:
+    with zipfile.ZipFile(src_zip, mode="r") as archive:
         for info in archive.infolist():
             mode = (info.external_attr >> 16) & 0o170000
             if mode == 0o120000:
