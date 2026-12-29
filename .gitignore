@@ -11,3 +11,5 @@ checkpoints/
 *.bak
 .worktrees/
 .superpowers/
+/shards/
+/kaggle_pkg/

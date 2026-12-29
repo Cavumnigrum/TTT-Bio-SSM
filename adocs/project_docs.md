@@ -18,21 +18,22 @@
 - `src/medaittt/` — пакет ядра Очереди 1:
   - `config.py` — `ModelConfig` (`tiny`, `base_12m`) и 5 пресетов `REGIME_PRESETS`.
   - `cli.py` — единый CLI (`medaittt` / `python -m medaittt.cli`).
-  - `shards/` — бинарный формат `ShardFormat v1` (`schema.py`, `io.py`) и адаптеры `adapters/` (`base.py`, `synthetic.py`, `clinical.py`, `wearables.py`).
+  - `shards/` — бинарный формат `ShardFormat v1` (`schema.py`, `io.py`), адаптеры `adapters/` (`base.py`, `synthetic.py`, `clinical.py`, `wearables.py`) и автозагрузчик `download/` (`transport.py`, `converters.py`, `runner.py`).
   - `model/` — `frontend.py` (`DualPathFrontEnd`), `bio_ssm.py` (2×2 ZOH `BioSSMBlock` с `O(L)` parallel scan), `ettt.py` (`ElasticGatedTTTBlock` с аналитическим LoRA-шагом), `jepa_head.py` (`MultiHorizonJEPAHead`), `backbone.py` (`MedAITTTModel` и `closed_loop_step_phi_ref`).
   - `train/` — `losses.py` (`gaussian_jepa_nll`, `vicreg_loss`), `sampler.py` (`DeterministicShardSampler`), `stages.py` (Этапы 1–3, `TimeBudgetSessionRunner`).
   - `monitor/` — `engram.py` (`EngramRankSizer`, `FLR`), `csd.py` (`OneStepFDFTLE`, остаточные CSD-метрики), `cusum.py` (`ConformalCusumDetector`), `online.py` (`OnlineAttractorMonitor`).
   - `eval/` — `metrics.py` (`evaluate_cohort_traces`, `cinc2019_utility`), `baselines.py` (`News2Baseline`, `NightSignalBaseline`, `SchefferClassicalCSDBaseline`, `SupervisedOutOfDomainBaseline`), `benchmark.py` (`BenchmarkSuiteRunner`, `run_auricle_linear_probe`).
   - `kaggle/` — `generator.py` (`KagglePackageGenerator`, `write_json_utf8_no_bom`, `assert_no_utf8_bom`, `wait_for_dataset_file_size`), `autopilot.py` (`AutopilotOrchestrator`, `QuotaPolicy`, `AutopilotState`).
 - `tests/` — 10 тестовых модулей `pytest` на CPU:
-  - `test_config_and_shards.py`, `test_adapters.py`, `test_frontend_and_ssm.py`, `test_ettt_lora.py`, `test_backbone_and_closed_loop.py`, `test_train_stages.py`, `test_engram_and_csd.py`, `test_online_monitor.py`, `test_eval_and_baselines.py`, `test_kaggle_and_autopilot.py`.
+  - `test_config_and_shards.py`, `test_adapters.py`, `test_downloader.py`, `test_frontend_and_ssm.py`, `test_ettt_lora.py`, `test_backbone_and_closed_loop.py`, `test_train_stages.py`, `test_engram_and_csd.py`, `test_online_monitor.py`, `test_eval_and_baselines.py`, `test_kaggle_and_autopilot.py`.
 - `.github/workflows/autopilot.yml` — почасовой GitHub Actions workflow (`schedule` + `workflow_dispatch`: `step`, `deploy-code`, `continue`, `pause`) на изолированной ветке `autopilot-state` с пересборкой `kernels/` на каждом тике в `${{ runner.temp }}/kaggle-pkg`, явной установкой `kaggle` и `six` и поддержкой переменных `AUTOPILOT_EXECUTE`, `MEDAITTT_SHARD_SLUGS`, `MEDAITTT_STAGE3_SHARD_SLUG`, `MEDAITTT_EVAL_SHARD_SLUG`, `MEDAITTT_EVAL_REGIME`, `MEDAITTT_TRAIN_STAGE`, `MEDAITTT_TRAIN_STEPS` (включая бесшовный переход Этап 1 → Этап 2 с `--init-from`).
 
 ### Команды CLI (`medaittt` / `python -m medaittt.cli`)
 
 | Команда | Назначение |
 | :--- | :--- |
-| `medaittt shard` | Компиляция Open Access адаптера или синтетики (`--synthetic`) в `ShardFormat v1` и `events.parquet` |
+| `medaittt shard` | Компиляция локального Open Access адаптера или синтетики (`--synthetic`) в `ShardFormat v1` и `events.parquet` |
+| `medaittt download` | Безопасное HTTPS-скачивание (`--list`, `--dataset`, `--bundle`) и конвертация `.mat` (`WildPPG`), `.edf` (`Sleep-EDF`), `.zip` (`TOLIFE`, `Stanford COVID`, `PerHeart`), `gzip REST` (`VitalDB`), `BIDMC` (волны 125→32 Гц), `CinC 2019`, `BIG IDEAs` напрямую в `ShardFormat v1` |
 | `medaittt train-session` | Сессия обучения Этапа 1 или 2 с атомарными чекпоинтами `checkpoint.pt`, `session.json`, `metrics.jsonl` |
 | `medaittt calibrate-stage3` | Калибровка Gradient-SVD базиса, диагонали Фишера `F0` и таблицы Engram (`stage3_artifacts.pt`) |
 | `medaittt eval-benchmark` | Бенчмарк 7 конфигураций §5.7, ранг-скан с `FLR`, выбор правила `--clinical-rule auto\|news2\|nightsignal` |

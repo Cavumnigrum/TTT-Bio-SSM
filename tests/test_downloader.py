@@ -1,0 +1,303 @@
+"""Офлайн-тесты безопасного HTTPS-загрузчика, Zip Slip и конвертеров `.mat`/`.edf`/`.zip`/VitalDB."""
+
+from __future__ import annotations
+
+import gzip
+import io
+import math
+import ssl
+import subprocess
+import sys
+import urllib.error
+import zipfile
+from pathlib import Path
+
+import numpy as np
+import pytest
+import scipy.io
+
+from medaittt.shards.adapters import compile_adapter_to_shard
+from medaittt.shards.download import (
+    DATASET_REGISTRY,
+    BidmcWaveAdapter,
+    convert_stanford_covid_zip,
+    download_and_compile_dataset,
+    read_edf_signals,
+    safe_extract_zip,
+    validate_https_url,
+)
+from medaittt.shards.download.transport import download_https_file, fetch_https_bytes
+from medaittt.shards.io import TokenShardReader
+from medaittt.shards.schema import read_events_parquet
+
+
+def _make_mini_edf_bytes(signal_vals: np.ndarray, *, label: str = "Resp", fs_hz: float = 10.0) -> bytes:
+    """Формирует валидный одноканальный файл EDF в памяти для проверки парсера."""
+    n_samples = int(signal_vals.shape[0])
+    n_records = 1
+    dur = float(n_samples) / fs_hz
+    header_bytes = 256 + 256
+    phys_min, phys_max = -100.0, 100.0
+    dig_min, dig_max = -32768, 32767
+    scaled = np.clip((signal_vals - phys_min) / (phys_max - phys_min) * (dig_max - dig_min) + dig_min, dig_min, dig_max)
+    pcm = np.round(scaled).astype("<i2").tobytes()
+
+    def _pad(text: str, width: int) -> bytes:
+        return text.ljust(width)[:width].encode("ascii")
+
+    hdr = b"".join(
+        [
+            _pad("0", 8),
+            _pad("X X X X", 80),
+            _pad("Startdate X X X", 80),
+            _pad("01.01.20", 8),
+            _pad("00.00.00", 8),
+            _pad(str(header_bytes), 8),
+            _pad("", 44),
+            _pad(str(n_records), 8),
+            _pad(f"{dur:.2f}", 8),
+            _pad("1", 4),
+            _pad(label, 16),
+            _pad("transducer", 80),
+            _pad("uV", 8),
+            _pad(f"{phys_min:.1f}", 8),
+            _pad(f"{phys_max:.1f}", 8),
+            _pad(str(dig_min), 8),
+            _pad(str(dig_max), 8),
+            _pad("none", 80),
+            _pad(str(n_samples), 8),
+            _pad("", 32),
+        ]
+    )
+    assert len(hdr) == header_bytes
+    return hdr + pcm
+
+
+def test_security_https_only_zip_slip_and_ssl_clock_hint(tmp_path: Path) -> None:
+    """Проверяет запрет HTTP/file URL, защиту от Zip Slip и понятную диагностику SSL-часов."""
+    for bad_url in ("http://example.com/data.zip", "file:///C:/secret.txt", "https:///no-host"):
+        with pytest.raises(ValueError):
+            validate_https_url(bad_url)
+
+    # Zip Slip обязан отклоняться без записи файла вне целевого каталога.
+    bad_zip = tmp_path / "slip.zip"
+    with zipfile.ZipFile(bad_zip, "w") as zf:
+        zf.writestr("../escape.csv", "a,b\n1,2\n")
+    dest = tmp_path / "extract"
+    with pytest.raises(ValueError, match="Zip Slip"):
+        safe_extract_zip(bad_zip, dest)
+    assert not (tmp_path / "escape.csv").exists()
+
+    # Диагностика просроченного SSL-сертификата из-за сдвинутых системных часов.
+    def _expired_opener(_req: object, timeout: float = 10.0) -> None:
+        _ = timeout
+        raise urllib.error.URLError(
+            ssl.SSLCertVerificationError(1, "certificate verify failed: certificate has expired")
+        )
+
+    with pytest.raises(RuntimeError, match="Синхронизировать") as exc_info:
+        fetch_https_bytes("https://physionet.org/files/challenge-2019/1.0.0/RECORDS", opener=_expired_opener)
+    msg = str(exc_info.value)
+    assert "wildppg" in msg and "vitaldb" in msg and "tolife_copd" in msg
+
+    with pytest.raises(RuntimeError, match="Синхронизировать"):
+        download_https_file("https://physionet.org/files/bidmc/1.0.0/RECORDS", tmp_path / "rec", opener=_expired_opener)
+
+
+def test_wildppg_mat_downloader_and_shard(tmp_path: Path) -> None:
+    """Проверяет конвертацию cell-массивов ``WildPPG.mat`` в валидный Tier 0 шард без BOM."""
+    mat_src = tmp_path / "src_wildppg.mat"
+    bpm_cells = np.empty((2, 1), dtype=object)
+    ppg_cells = np.empty((2, 1), dtype=object)
+    alt_cells = np.empty((2, 1), dtype=object)
+    bpm_cells[0, 0] = np.full((60, 1), 72.0, dtype=np.float64)
+    bpm_cells[1, 0] = np.concatenate([np.full((30, 1), 10.0), np.full((30, 1), 85.0)])
+    ppg_cells[0, 0] = np.linspace(0.1, 1.0, 600, dtype=np.float64).reshape(-1, 1)
+    ppg_cells[1, 0] = np.linspace(0.2, 1.2, 600, dtype=np.float64).reshape(-1, 1)
+    alt_cells[0, 0] = np.full((60, 1), 450.0, dtype=np.float64)
+    alt_cells[1, 0] = np.full((60, 1), 460.0, dtype=np.float64)
+    scipy.io.savemat(
+        str(mat_src),
+        {"data_bpm_values": bpm_cells, "data_ppg_wrist": ppg_cells, "data_altitude_values": alt_cells},
+    )
+
+    def _fake_dl(_url: str, dst: Path) -> Path:
+        dst.write_bytes(mat_src.read_bytes())
+        return dst
+
+    shard_dir = download_and_compile_dataset(
+        "wildppg",
+        tmp_path / "wildppg_shard",
+        dt_sec=15.0,
+        write_events=False,
+        download_fn=_fake_dl,
+    )
+    assert not (shard_dir / "events.parquet").exists()
+    with TokenShardReader(shard_dir) as reader:
+        entries = reader.list_subjects()
+        assert len(entries) == 2
+        b0 = reader.read_window(0, 0, 4)
+        assert math.isclose(float(b0.x_num[0, 0]), 72.0, abs_tol=1e-4)
+        assert float(b0.m_num[0, 1]) == 1.0  # PPG канал
+        b1 = reader.read_window(1, 0, 4)
+        # Нефизиологический HR=10 на первых 30 с обязан стать пропуском (m_num=0).
+        assert float(b1.m_num[0, 0]) == 0.0
+        assert math.isclose(float(b1.x_num[2, 0]), 85.0, abs_tol=1e-4)
+
+
+def test_vitaldb_gzip_api_filters_artifacts_and_hides_map(tmp_path: Path) -> None:
+    """Артефакт катетера ``-8`` не создаёт ложное событие; ``ART_MBP`` скрыт из ``x_num``."""
+    cases_csv = "caseid,subjectid\n1,100\n"
+    trks_csv = (
+        "caseid,tname,tid\n"
+        "1,Solar8000/HR,tid_hr\n"
+        "1,Solar8000/PLETH_SPO2,tid_spo2\n"
+        "1,Solar8000/ART_MBP,tid_mbp\n"
+        "1,Orchestra/NEPI_RATE,tid_nepi\n"
+    )
+    hr_csv = "Time,Solar8000/HR\n2,72\n1500,90\n1560,95\n1620,100\n2000,88\n"
+    spo2_csv = "Time,Solar8000/PLETH_SPO2\n2,98\n1500,96\n1560,95\n1620,94\n2000,97\n"
+    # Стартовый артефакт -8 на t=2..90 с обязан быть отброшен (<= 20 мм рт. ст.).
+    mbp_csv = (
+        "Time,Solar8000/ART_MBP\n"
+        "2,-8\n30,-8\n90,-8\n"
+        "1200,85\n"
+        "1500,55\n1530,54\n1560,55\n1590,56\n1620,55\n"
+        "2000,75\n"
+    )
+    nepi_csv = "Time,Orchestra/NEPI_RATE\n2000,0.08\n"
+    blobs = {
+        "https://api.vitaldb.net/cases": gzip.compress(cases_csv.encode("utf-8")),
+        "https://api.vitaldb.net/trks": gzip.compress(trks_csv.encode("utf-8")),
+        "https://api.vitaldb.net/tid_hr": gzip.compress(hr_csv.encode("utf-8")),
+        "https://api.vitaldb.net/tid_spo2": gzip.compress(spo2_csv.encode("utf-8")),
+        "https://api.vitaldb.net/tid_mbp": gzip.compress(mbp_csv.encode("utf-8")),
+        "https://api.vitaldb.net/tid_nepi": gzip.compress(nepi_csv.encode("utf-8")),
+    }
+
+    shard_dir = download_and_compile_dataset(
+        "vitaldb",
+        tmp_path / "vitaldb_shard",
+        max_subjects=1,
+        write_events=True,
+        fetch_bytes_fn=lambda url: blobs[url],
+    )
+    events = read_events_parquet(shard_dir / "events.parquet")
+    assert len(events) == 1
+    assert math.isclose(events[0].event_time_sec, 1500.0, abs_tol=1e-6)
+    assert events[0].censor_time_sec is not None
+    assert math.isclose(events[0].censor_time_sec, 2000.0, abs_tol=1e-6)
+    with TokenShardReader(shard_dir) as reader:
+        batch = reader.read_window(0, 0, reader.list_subjects()[0].n_tokens)
+        # Значения 54..56 мм рт. ст. из скрытого ART_MBP не должны попасть в каналы x_num.
+        present = batch.x_num[batch.m_num > 0.5].numpy()
+        assert not np.any((present >= 50.0) & (present <= 60.0))
+
+
+def test_tolife_zip_respects_index_validity_and_exacerbation_register(tmp_path: Path) -> None:
+    """Нули при ``index_validity=0`` становятся ``m_num=0``; даты обострений точны в секундах."""
+    zip_path = tmp_path / "tolife.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr(
+            "index/GERMANY/GER-002/SHRI.csv",
+            "Timestamp,hr_mean,hr_std,hr_max,hr_min,index_validity,data_validity\n"
+            "2024-06-13T22:00:00Z,0,0,0,0,0,0\n"
+            "2024-06-14T22:00:00Z,71.5,5,85,60,1,1\n"
+            "2024-06-15T22:00:00Z,0,0,0,0,0,1\n"
+            "2024-06-16T22:00:00Z,74.0,6,88,61,1,1\n",
+        )
+        zf.writestr(
+            "index/GERMANY/GER-002/BRI.csv",
+            "Timestamp,rf_mean,index_validity,data_validity\n"
+            "2024-06-14T22:00:00Z,16.5,1,1\n"
+            "2024-06-16T22:00:00Z,19.0,1,1\n",
+        )
+        zf.writestr(
+            "index/exacerbations_all.csv",
+            "Date,PatientId,Kit-id,Type,Country\n"
+            "2024-06-16,21003,GER-002,Moderate,GERMANY\n",
+        )
+
+    shard_dir = download_and_compile_dataset(
+        "tolife_copd",
+        tmp_path / "tolife_shard",
+        download_fn=lambda _url, dst: (dst.write_bytes(zip_path.read_bytes()) and dst) or dst,
+    )
+    events = read_events_parquet(shard_dir / "events.parquet")
+    assert len(events) == 1
+    assert events[0].subject_id == "GER-002"
+    assert math.isclose(events[0].event_time_sec, 2.0 * 86400.0, abs_tol=1e-6)
+    with TokenShardReader(shard_dir) as reader:
+        b = reader.read_window(0, 0, reader.list_subjects()[0].n_tokens)
+        assert float(b.m_num[0, 0]) == 1.0
+        assert math.isclose(float(b.x_num[0, 0]), 71.5, abs_tol=1e-4)
+        # Невалидный день 2024-06-15 с нулём не должен содержать нулевой пульс.
+        assert not np.any((b.m_num.numpy() > 0.5) & (b.x_num.numpy() == 0.0))
+
+
+def test_stanford_bidmc_waves_edf_and_cli_lazy_imports(tmp_path: Path) -> None:
+    """Проверяет Stanford COVID zip, реальный ``waves.fp16.bin`` BIDMC, EDF-ридер и ленивый CLI."""
+    # 1. Stanford COVID Phase 1 zip
+    st_zip = tmp_path / "stanford.zip"
+    with zipfile.ZipFile(st_zip, "w") as zf:
+        zf.writestr(
+            "COVID-19-Wearables/U1_hr.csv",
+            '"user","datetime","heartrate"\n"U1","2024-08-10 01:00:00",60\n"U1","2024-08-10 01:05:00",80\n',
+        )
+        zf.writestr(
+            "COVID-19-Wearables/U1_steps.csv",
+            '"user","datetime","steps"\n"U1","2024-08-10 01:00:00",0\n"U1","2024-08-10 01:05:00",120\n',
+        )
+        zf.writestr(
+            "COVID-19-Wearables/U1_sleep.csv",
+            '"user","datetime","stage_duration","stage"\n"U1","2024-08-10 01:00:00",300,"light"\n',
+        )
+    st_out = convert_stanford_covid_zip(st_zip, tmp_path / "st_tab", bin_dt_sec=300.0)
+    assert (st_out / "U1.parquet").is_file()
+
+    # 2. BIDMC волны 125 Гц -> 32 Гц (настоящий waves.fp16.bin!)
+    bidmc_dir = tmp_path / "bidmc_raw"
+    bidmc_dir.mkdir()
+    num_lines = ["Time [s], HR, PULSE, RESP, SpO2"] + [f"{t},75,75,16,98" for t in range(20)]
+    (bidmc_dir / "bidmc_01_Numerics.csv").write_text("\n".join(num_lines) + "\n", encoding="utf-8")
+    sig_lines = ["Time [s], RESP, PLETH, II, V"]
+    for i in range(2500):
+        t = i / 125.0
+        sig_lines.append(f"{t:.3f},{math.sin(t):.4f},{math.cos(t):.4f},{0.5 * math.sin(2 * t):.4f},0.1")
+    (bidmc_dir / "bidmc_01_Signals.csv").write_text("\n".join(sig_lines) + "\n", encoding="utf-8")
+    bidmc_shard = compile_adapter_to_shard(BidmcWaveAdapter(bidmc_dir, dt_sec=10.0), tmp_path / "bidmc_shard", write_events=False)
+    assert (bidmc_shard / "waves.fp16.bin").is_file()
+    with TokenShardReader(bidmc_shard) as reader:
+        wb = reader.read_window(0, 0, 2)
+        assert tuple(wb.x_wave.shape) == (2, 4, 320)
+        assert bool(wb.m_wave.all())
+
+    # 3. Чистый EDF-парсер
+    t_sig = np.linspace(0.0, 2.0 * math.pi, 100, dtype=np.float64)
+    expected_edf = (50.0 * np.sin(t_sig)).astype(np.float32)
+    edf_path = tmp_path / "sample.edf"
+    edf_path.write_bytes(_make_mini_edf_bytes(expected_edf, label="Resp", fs_hz=10.0))
+    signals, duration = read_edf_signals(edf_path)
+    assert math.isclose(duration, 10.0, abs_tol=1e-6)
+    assert "Resp" in signals
+    arr, fs_hz = signals["Resp"]
+    assert math.isclose(fs_hz, 10.0, abs_tol=1e-6)
+    assert np.allclose(arr, expected_edf, atol=0.02)
+
+    # 4. CLI --list и сохранение ленивого импорта (без torch/numpy/scipy).
+    from medaittt.cli import main as cli_main
+
+    assert cli_main(["download", "--list"]) == 0
+    assert len(DATASET_REGISTRY) == 9
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, medaittt.cli; assert 'torch' not in sys.modules; assert 'numpy' not in sys.modules; assert 'scipy' not in sys.modules",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc.returncode == 0, f"CLI потянул тяжёлые импорты: {proc.stderr}"

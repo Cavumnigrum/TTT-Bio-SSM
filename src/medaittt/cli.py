@@ -117,6 +117,48 @@ def _cmd_shard(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_download(args: argparse.Namespace) -> int:
+    """Выполняет подкоманду ``medaittt download`` (ленивый импорт загрузчика)."""
+    from medaittt.shards.download import (
+        download_and_compile_dataset,
+        download_bundle,
+        format_dataset_catalog,
+    )
+
+    if args.list:
+        print(format_dataset_catalog())
+        return 0
+    if args.out_dir is None:
+        raise ValueError("Укажите --out-dir (либо используйте --list для просмотра каталога).")
+    if bool(args.dataset) == bool(args.bundle):
+        raise ValueError("Укажите ровно один из флагов: --dataset <key> или --bundle <name>.")
+
+    if args.bundle is not None:
+        results = download_bundle(
+            args.bundle,
+            Path(args.out_dir),
+            raw_cache_root=Path(args.raw_cache_dir) if args.raw_cache_dir else None,
+            keep_raw=bool(args.keep_raw),
+            max_subjects=args.max_subjects,
+        )
+        for name, shard_path in results.items():
+            print(f"Бандл {args.bundle}/{name} сохранён: {shard_path}")
+        return 0
+
+    shard_dir = download_and_compile_dataset(
+        args.dataset,
+        Path(args.out_dir),
+        raw_cache_dir=Path(args.raw_cache_dir) if args.raw_cache_dir else None,
+        keep_raw=bool(args.keep_raw),
+        max_subjects=args.max_subjects,
+        dt_sec=args.dt_sec,
+        write_events=not args.no_events,
+        metadata_csv=Path(args.metadata_csv) if args.metadata_csv else None,
+    )
+    print(f"Датасет {args.dataset} скачан и скомпилирован: {shard_dir}")
+    return 0
+
+
 def _load_model_from_checkpoint(checkpoint_path: Path, preset: str) -> object:
     """Лениво загружает ``MedAITTTModel`` с ``weights_only=True`` и сверкой отпечатка."""
     import torch
@@ -403,6 +445,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_shard.add_argument("--seed", type=int, default=0)
     p_shard.add_argument("--no-events", action="store_true")
     p_shard.set_defaults(func=_cmd_shard)
+
+    p_dl = sub.add_parser("download", help="Скачивает Open Access датасет и компилирует в ShardFormat v1.")
+    p_dl.add_argument("--list", action="store_true", help="Показать список доступных датасетов и бандлов.")
+    p_dl.add_argument("--dataset", default=None, help="Ключ датасета (tolife_copd, vitaldb, wildppg, bidmc, ...).")
+    p_dl.add_argument(
+        "--bundle",
+        choices=("local_instant", "tier0_wearables"),
+        default=None,
+        help="Пакетная загрузка согласованного набора шардов.",
+    )
+    p_dl.add_argument("--out-dir", default=None, help="Целевая директория шарда (или корень бандла).")
+    p_dl.add_argument("--raw-cache-dir", default=None, help="Каталог кэша скачанных сырых файлов.")
+    p_dl.add_argument("--keep-raw", action="store_true", help="Не удалять промежуточные распакованные таблицы.")
+    p_dl.add_argument("--max-subjects", type=int, default=None, help="Ограничение числа субъектов/операций.")
+    p_dl.add_argument("--dt-sec", type=float, default=None, help="Переопределение шага биннинга в секундах.")
+    p_dl.add_argument("--no-events", action="store_true", help="Не записывать events.parquet.")
+    p_dl.add_argument("--metadata-csv", default=None, help="Опциональный CSV с symptom_onset для stanford_covid.")
+    p_dl.set_defaults(func=_cmd_download)
 
     p_train = sub.add_parser("train-session", help="Запускает сессию обучения Этапа 1 или 2.")
     p_train.add_argument("--shard-dir", action="append", required=True, help="Директория шарда (можно повторять).")

@@ -282,6 +282,13 @@ subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--no-deps', whee
 print('Installed:', wheels[-1])"""
 
 
+_AUTO_DOWNLOAD_KEY_MAP: dict[str, str] = {
+    "wearable_pretrain": "bidmc",
+    "cinc2019": "cinc2019",
+    "stanford_covid": "stanford_covid",
+}
+
+
 def _sharding_cell(
     job_name: str,
     output_dataset_slug: str,
@@ -290,42 +297,49 @@ def _sharding_cell(
     dataset_license: str,
     source_dataset_slug: str | None,
 ) -> str:
-    """Возвращает код ячейки CPU-шардинга Open Access датасета с честной лицензией."""
+    """Возвращает код ячейки CPU-шардинга с автозагрузкой Open Access датасетов."""
     is_private = "False" if public_datasets else "True"
     if source_dataset_slug is not None:
         raw_mount = f"/kaggle/input/{source_dataset_slug.split('/')[-1]}"
-        source_check = (
+        compile_block = (
             f"raw_input_dir = Path({raw_mount!r})\n"
             f"if not raw_input_dir.exists():\n"
-            f"    raise FileNotFoundError(f'Не найден примонтированный источник данных: {{raw_input_dir}}')"
+            f"    raise FileNotFoundError(f'Не найден примонтированный источник данных: {{raw_input_dir}}')\n"
+            f"subprocess.check_call([\n"
+            f"    sys.executable, '-m', 'medaittt.cli', 'shard',\n"
+            f"    '--dataset', {dataset_id!r},\n"
+            f"    '--input-dir', str(raw_input_dir),\n"
+            f"    '--out-dir', str(shard_dir),\n"
+            f"])"
         )
     else:
-        # Без source_dataset_slug пользователь должен примонтировать сырой Open Access датасет отдельно.
-        raw_mount = f"/kaggle/input/{dataset_id}-raw"
-        source_check = (
-            f"raw_input_dir = Path({raw_mount!r})\n"
-            f"if not raw_input_dir.exists():\n"
-            f"    raise FileNotFoundError(\n"
-            f"        'Сырой источник {dataset_id} не примонтирован в {raw_mount}. '\n"
-            f"        'Передайте source_dataset_slug в generate_cloud_sharding_kernels или '\n"
-            f"        'скачайте Open Access архив в /kaggle/working/{dataset_id}-raw.'\n"
-            f"    )"
+        auto_dl_key = _AUTO_DOWNLOAD_KEY_MAP.get(dataset_id, dataset_id)
+        local_raw = f"/kaggle/working/{dataset_id}-raw"
+        compile_block = (
+            f"local_raw_dir = Path({local_raw!r})\n"
+            f"if local_raw_dir.exists():\n"
+            f"    subprocess.check_call([\n"
+            f"        sys.executable, '-m', 'medaittt.cli', 'shard',\n"
+            f"        '--dataset', {dataset_id!r},\n"
+            f"        '--input-dir', str(local_raw_dir),\n"
+            f"        '--out-dir', str(shard_dir),\n"
+            f"    ])\n"
+            f"else:\n"
+            f"    subprocess.check_call([\n"
+            f"        sys.executable, '-m', 'medaittt.cli', 'download',\n"
+            f"        '--dataset', {auto_dl_key!r},\n"
+            f"        '--out-dir', str(shard_dir),\n"
+            f"    ])"
         )
     return f"""import json
 from pathlib import Path
 import subprocess
 import sys
 
-{source_check}
 out_root = Path('/kaggle/working/{job_name}')
 out_root.mkdir(parents=True, exist_ok=True)
 shard_dir = out_root / 'shard'
-subprocess.check_call([
-    sys.executable, '-m', 'medaittt.cli', 'shard',
-    '--dataset', '{dataset_id}',
-    '--input-dir', str(raw_input_dir),
-    '--out-dir', str(shard_dir),
-])
+{compile_block}
 meta = {{
     'title': '{output_dataset_slug}',
     'id': '{output_dataset_slug}',
