@@ -1517,3 +1517,158 @@ def test_wait_for_dataset_file_size_handles_transient_404_and_human_kb_units() -
             max_attempts=2,
             poll_sec=0.0,
         )
+
+
+def test_multishard_resolver_skips_truncated_zero_byte_shard_with_warning(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Проверяет отбраковку 0-байтовых и усечённых волновых шардов до дедупликации в CLI и ноутбуках."""
+    import ast
+    import sys
+
+    from medaittt.kaggle.generator import (
+        check_shard_dir_integrity,
+        resolve_eval_shards_with_regimes,
+        resolve_pretrain_shard_dirs,
+    )
+
+    ds_root = tmp_path / "medaittt-shards"
+    itemsize = 184
+    wave_bytes = 4 * 320 * 2
+
+    def _mk_full_shard(
+        name: str,
+        dataset_id: str,
+        *,
+        declared_tokens: int,
+        actual_tokens_bytes: int,
+        declared_waves: int = 0,
+        actual_waves_bytes: int | None = None,
+        has_events: bool = False,
+    ) -> Path:
+        sdir = ds_root / name
+        sdir.mkdir(parents=True)
+        write_json_utf8_no_bom(
+            sdir / "manifest.json",
+            {
+                "dataset_id": dataset_id,
+                "schema_version": 1,
+                "token_dtype_itemsize": itemsize,
+                "total_tokens": declared_tokens,
+                "total_waves": declared_waves,
+                "has_waves": declared_waves > 0,
+            },
+        )
+        (sdir / "tokens.bin").write_bytes(b"\x00" * actual_tokens_bytes)
+        if actual_waves_bytes is not None:
+            (sdir / "waves.fp16.bin").write_bytes(b"\x00" * actual_waves_bytes)
+        if has_events:
+            (sdir / "events.parquet").write_bytes(b"PAR1")
+        return sdir
+
+    _mk_full_shard(
+        "wildppg",
+        "wildppg",
+        declared_tokens=10,
+        actual_tokens_bytes=10 * itemsize,
+        declared_waves=10,
+        actual_waves_bytes=10 * wave_bytes,
+    )
+    _mk_full_shard(
+        "vitaldb_pretrain",
+        "vitaldb",
+        declared_tokens=20,
+        actual_tokens_bytes=20 * itemsize,
+        declared_waves=20,
+        actual_waves_bytes=2 * wave_bytes,  # Намеренно усечённый waves.fp16.bin.
+    )
+    _mk_full_shard(
+        "vitaldb_tier0",
+        "vitaldb",
+        declared_tokens=8,
+        actual_tokens_bytes=8 * itemsize,
+        declared_waves=0,
+    )
+    _mk_full_shard(
+        "stanford_covid_phase2",
+        "stanford_covid_phase2",
+        declared_tokens=57050143,
+        actual_tokens_bytes=0,
+        declared_waves=0,
+    )
+    _mk_full_shard(
+        "vitaldb_eval",
+        "vitaldb",
+        declared_tokens=5,
+        actual_tokens_bytes=5 * itemsize,
+        declared_waves=0,
+        has_events=True,
+    )
+    _mk_full_shard(
+        "broken_eval",
+        "tolife_copd",
+        declared_tokens=5,
+        actual_tokens_bytes=0,
+        declared_waves=0,
+        has_events=True,
+    )
+
+    ok_phase2, reason_phase2 = check_shard_dir_integrity(ds_root / "stanford_covid_phase2")
+    assert ok_phase2 is False
+    assert "tokens.bin" in reason_phase2
+
+    pretrain_dirs = resolve_pretrain_shard_dirs(ds_root)
+    assert [p.name for p in pretrain_dirs] == ["vitaldb_tier0", "wildppg"]
+    err_pretrain = capsys.readouterr().err
+    assert "WARNING:" in err_pretrain
+    assert "stanford_covid_phase2" in err_pretrain
+    assert "vitaldb_pretrain" in err_pretrain
+
+    eval_pairs = resolve_eval_shards_with_regimes(ds_root, default_regime="intraop_fast")
+    assert [(p.name, reg) for p, reg in eval_pairs] == [("vitaldb_eval", "intraop_fast")]
+    err_eval = capsys.readouterr().err
+    assert "WARNING:" in err_eval
+    assert "broken_eval" in err_eval
+
+    # Проверяем идентичность встроенных резолверов внутри сгенерированных ноутбуков.
+    gen = KagglePackageGenerator("alerov")
+    kernels = gen.generate_ping_pong_kernels(
+        tmp_path / "kernels",
+        shard_dataset_slugs=["alerov/medaittt-shards"],
+    )
+
+    def _exec_defs(cell_src: str, names: set[str], extra_ns: dict[str, object]) -> dict[str, object]:
+        tree = ast.parse(cell_src)
+        selected = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+        assert {node.name for node in selected} == names
+        ns: dict[str, object] = {"json": json, "Path": Path, "sys": sys, **extra_ns}
+        mod = ast.Module(body=selected, type_ignores=[])
+        exec(compile(mod, "<generated-cell>", "exec"), ns)
+        return ns
+
+    train_cell = "".join(
+        json.loads((kernels["medaittt-train-a"] / "medaittt-train-a.ipynb").read_text(encoding="utf-8"))["cells"][1]["source"]
+    )
+    train_ns = _exec_defs(
+        train_cell,
+        {"_check_shard_complete", "_filter_valid_shards", "_resolve_pretrain_dirs"},
+        {},
+    )
+    nb_pretrain = train_ns["_resolve_pretrain_dirs"]([str(ds_root)])  # type: ignore[operator]
+    assert [p.name for p in nb_pretrain] == ["vitaldb_tier0", "wildppg"]
+    assert "stanford_covid_phase2" in capsys.readouterr().err
+
+    eval_cell = "".join(
+        json.loads((kernels["medaittt-eval"] / "medaittt-eval.ipynb").read_text(encoding="utf-8"))["cells"][1]["source"]
+    )
+    eval_ns = _exec_defs(
+        eval_cell,
+        {"_check_shard_complete", "_filter_valid_shards", "_read_ds_id", "_resolve_stage3_shards", "_resolve_eval_targets"},
+        {"_REGIME_BY_DS": {"vitaldb": "intraop_fast", "tolife_copd": "chronic_daily"}},
+    )
+    nb_stage3 = eval_ns["_resolve_stage3_shards"]([str(ds_root)])  # type: ignore[operator]
+    assert [p.name for p in nb_stage3] == ["vitaldb_tier0", "wildppg"]
+    nb_eval = eval_ns["_resolve_eval_targets"]([str(ds_root)], "intraop_fast")  # type: ignore[operator]
+    assert [(p.name, reg, is_multi) for p, reg, is_multi in nb_eval] == [("vitaldb_eval", "intraop_fast", True)]
+    assert "broken_eval" in capsys.readouterr().err

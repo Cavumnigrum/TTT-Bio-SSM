@@ -581,3 +581,57 @@ def test_shard_writer_sparse_waves_without_wave_indices(tmp_path: Path) -> None:
         with TokenShardWriter(tmp_path / f"bad_sparse_{idx}", dataset_id="ds") as writer:
             with pytest.raises(ValueError):
                 writer.append_subject("s0", bad_tokens, waves=waves)
+
+
+def test_shard_writer_is_atomic_and_preserves_existing_shard_on_abort(tmp_path: Path) -> None:
+    """Прерванная перезапись не портит готовый шард, а финализация без волн удаляет старый waves.fp16.bin."""
+    shard_dir = tmp_path / "atomic_shard"
+    orig_tokens = _make_tokens(6, seed=101)
+    orig_waves = _make_waves(6, seed=202)
+    with TokenShardWriter(shard_dir, dataset_id="ds") as writer:
+        writer.append_subject("s0", orig_tokens, waves=orig_waves)
+        writer.finalize()
+
+    manifest_path = shard_dir / "manifest.json"
+    tokens_path = shard_dir / "tokens.bin"
+    waves_path = shard_dir / "waves.fp16.bin"
+    ref_manifest = manifest_path.read_bytes()
+    ref_tokens = tokens_path.read_bytes()
+    ref_waves = waves_path.read_bytes()
+
+    # Имитация Ctrl+C при повторном запуске: до и после записи субъекта без вызова finalize().
+    with pytest.raises(RuntimeError, match="Simulated Ctrl\\+C"):
+        with TokenShardWriter(shard_dir, dataset_id="ds") as aborted_writer:
+            aborted_writer.append_subject("s_new", _make_tokens(4, seed=303), waves=_make_waves(4, seed=404))
+            raise RuntimeError("Simulated Ctrl+C")
+
+    assert list(shard_dir.glob("*.tmp")) == []
+    assert manifest_path.read_bytes() == ref_manifest
+    assert tokens_path.read_bytes() == ref_tokens
+    assert waves_path.read_bytes() == ref_waves
+    with TokenShardReader(shard_dir) as reader:
+        subjects = reader.list_subjects()
+        assert len(subjects) == 1
+        assert subjects[0].subject_id == "s0"
+        assert subjects[0].n_tokens == 6
+        assert subjects[0].has_waves is True
+        batch = reader.read_window(0, start=0, length=6)
+        assert batch.m_wave.tolist() == [1.0] * 6
+
+    # Перекомпиляция того же шарда без волн должна удалить устаревший waves.fp16.bin.
+    with TokenShardWriter(shard_dir, dataset_id="ds") as writer_no_waves:
+        writer_no_waves.append_subject("s0", _make_tokens(3, seed=505), waves=None)
+        writer_no_waves.finalize()
+
+    assert list(shard_dir.glob("*.tmp")) == []
+    assert not waves_path.exists()
+    manifest_after = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest_after["total_tokens"] == 3
+    assert manifest_after["has_waves"] is False
+    assert manifest_after["total_waves"] == 0
+    with TokenShardReader(shard_dir) as reader_after:
+        subjects_after = reader_after.list_subjects()
+        assert len(subjects_after) == 1
+        assert subjects_after[0].n_tokens == 3
+        assert subjects_after[0].has_waves is False
+        assert reader_after.read_window(0, start=0, length=3).m_wave.tolist() == [0.0, 0.0, 0.0]

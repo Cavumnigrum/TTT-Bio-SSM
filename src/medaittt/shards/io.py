@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import asdict
 from pathlib import Path
 from types import TracebackType
@@ -97,7 +98,11 @@ class TokenShardWriter:
         self._val_ratio = val_ratio
         self._schema_version = schema_version
 
-        self._tokens_file: BinaryIO | None = (self._shard_dir / _TOKENS_NAME).open("wb")
+        self._tokens_tmp_path = self._shard_dir / f"{_TOKENS_NAME}.tmp"
+        self._waves_tmp_path = self._shard_dir / f"{_WAVES_NAME}.tmp"
+        self._manifest_tmp_path = self._shard_dir / f"{_MANIFEST_NAME}.tmp"
+        # Пишем во временные файлы, чтобы обрыв (например, Ctrl+C) не повредил готовый шард.
+        self._tokens_file: BinaryIO | None = self._tokens_tmp_path.open("wb")
         self._waves_file: BinaryIO | None = None
         self._subjects: list[SubjectEntry] = []
         self._seen_keys: set[tuple[str, str]] = set()
@@ -239,7 +244,7 @@ class TokenShardWriter:
         has_waves = waves_arr is not None
         if waves_arr is not None:
             if self._waves_file is None:
-                self._waves_file = (self._shard_dir / _WAVES_NAME).open("wb")
+                self._waves_file = self._waves_tmp_path.open("wb")
             self._waves_file.write(waves_arr.tobytes())
             self._wave_count += int(waves_arr.shape[0])
 
@@ -262,8 +267,20 @@ class TokenShardWriter:
         self._token_count += n_tokens
         return entry
 
+    def _close_handles(self) -> None:
+        """Сбрасывает буферы на диск и закрывает открытые временные файловые дескрипторы."""
+        for attr_name in ("_tokens_file", "_waves_file"):
+            handle: BinaryIO | None = getattr(self, attr_name)
+            if handle is not None:
+                try:
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                finally:
+                    handle.close()
+                    setattr(self, attr_name, None)
+
     def finalize(self) -> Path:
-        """Закрывает бинарные файлы и атомарно записывает ``manifest.json`` в UTF-8 без BOM.
+        """Синхронизирует временные файлы и атомарно заменяет шард с ``manifest.json`` без BOM.
 
         Returns:
             Путь к записанному файлу ``manifest.json``.
@@ -277,7 +294,7 @@ class TokenShardWriter:
         if not self._subjects:
             raise ValueError("Нельзя финализировать пустой шард без субъектов.")
 
-        self.close()
+        self._close_handles()
         manifest = {
             "schema_version": self._schema_version,
             "dataset_id": self._dataset_id if self._dataset_id is not None else "mixed",
@@ -288,23 +305,30 @@ class TokenShardWriter:
             "subjects": [asdict(subj) for subj in self._subjects],
         }
         manifest_path = self._shard_dir / _MANIFEST_NAME
-        tmp_path = self._shard_dir / f"{_MANIFEST_NAME}.tmp"
-        tmp_path.write_text(
-            json.dumps(manifest, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        tmp_path.replace(manifest_path)
+        with self._manifest_tmp_path.open("w", encoding="utf-8", newline="\n") as mf:
+            mf.write(json.dumps(manifest, indent=2, ensure_ascii=False))
+            mf.flush()
+            os.fsync(mf.fileno())
+
+        os.replace(self._tokens_tmp_path, self._shard_dir / _TOKENS_NAME)
+        waves_path = self._shard_dir / _WAVES_NAME
+        if self._wave_count > 0:
+            os.replace(self._waves_tmp_path, waves_path)
+        else:
+            # При перекомпиляции без волн удаляем старый файл, чтобы не оставлять висячие данные.
+            self._waves_tmp_path.unlink(missing_ok=True)
+            waves_path.unlink(missing_ok=True)
+        os.replace(self._manifest_tmp_path, manifest_path)
         self._finalized = True
         return manifest_path
 
     def close(self) -> None:
-        """Безопасно закрывает открытые файловые дескрипторы бинарных файлов."""
-        if self._tokens_file is not None:
-            self._tokens_file.close()
-            self._tokens_file = None
-        if self._waves_file is not None:
-            self._waves_file.close()
-            self._waves_file = None
+        """Закрывает открытые дескрипторы и удаляет незавершённые временные файлы."""
+        self._close_handles()
+        if not self._finalized:
+            self._tokens_tmp_path.unlink(missing_ok=True)
+            self._waves_tmp_path.unlink(missing_ok=True)
+            self._manifest_tmp_path.unlink(missing_ok=True)
 
 
 class TokenShardReader:

@@ -10,12 +10,15 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 UTF8_BOM: bytes = b"\xef\xbb\xbf"
+_TOKEN_RECORD_BYTES: int = 184
+_WAVE_WINDOW_BYTES: int = 4 * 320 * 2
 _CODE_DATASET_SLUG: str = "medaittt-code"
 _TRAIN_INIT_SLUG: str = "medaittt-train-init"
 _TRAIN_A_SLUG: str = "medaittt-train-a"
@@ -93,20 +96,149 @@ def _read_manifest_dataset_id(shard_dir: Path) -> str:
         return shard_dir.name
 
 
+def check_shard_dir_integrity(shard_dir: Path) -> tuple[bool, str]:
+    """Проверяет согласованность размеров ``tokens.bin`` и ``waves.fp16.bin`` с ``manifest.json``.
+
+    Args:
+        shard_dir: Директория проверяемого шарда ShardFormat v1.
+
+    Returns:
+        Кортеж ``(валиден, причина_ошибки)``. Для валидного шарда причина пуста.
+    """
+    manifest_path = shard_dir / "manifest.json"
+    tokens_path = shard_dir / "tokens.bin"
+    if not manifest_path.is_file():
+        return False, "отсутствует manifest.json"
+    if not tokens_path.is_file():
+        return False, "отсутствует tokens.bin"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            return False, "manifest.json не является JSON-объектом"
+        schema_ver = manifest.get("schema_version", 1)
+        if isinstance(schema_ver, bool) or int(schema_ver) != 1:
+            return False, f"неподдерживаемая schema_version={schema_ver!r}"
+        actual_tokens = tokens_path.stat().st_size
+        if "total_tokens" in manifest or "token_dtype_itemsize" in manifest:
+            raw_tokens = manifest.get("total_tokens", 0)
+            raw_itemsize = manifest.get("token_dtype_itemsize", _TOKEN_RECORD_BYTES)
+            raw_waves = manifest.get("total_waves", 0)
+            if isinstance(raw_tokens, bool) or isinstance(raw_itemsize, bool) or isinstance(raw_waves, bool):
+                return False, "некорректные булевы счётчики в manifest.json"
+            total_tokens = int(raw_tokens)
+            itemsize = int(raw_itemsize)
+            total_waves = int(raw_waves)
+            if total_tokens <= 0 or itemsize != _TOKEN_RECORD_BYTES:
+                return False, f"некорректный заголовок токенов (total_tokens={total_tokens}, itemsize={itemsize})"
+            expected_tokens = total_tokens * itemsize
+            if actual_tokens != expected_tokens:
+                return False, f"некорректный размер tokens.bin: {actual_tokens} != {expected_tokens}"
+            if total_waves < 0:
+                return False, f"некорректное число волн (total_waves={total_waves})"
+            if total_waves > 0:
+                waves_path = shard_dir / "waves.fp16.bin"
+                if not waves_path.is_file():
+                    return False, f"отсутствует waves.fp16.bin для total_waves={total_waves}"
+                expected_waves = total_waves * _WAVE_WINDOW_BYTES
+                actual_waves = waves_path.stat().st_size
+                if actual_waves != expected_waves:
+                    return False, f"некорректный размер waves.fp16.bin: {actual_waves} != {expected_waves}"
+        else:
+            # Минимальные манифесты без счётчиков в модульных тестах: требуем непустые бинарные файлы.
+            if actual_tokens <= 0:
+                return False, "пустой tokens.bin (0 байт)"
+            waves_path = shard_dir / "waves.fp16.bin"
+            if waves_path.is_file() and waves_path.stat().st_size <= 0:
+                return False, "пустой waves.fp16.bin (0 байт)"
+    except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+        return False, f"ошибка чтения шарда: {exc}"
+    return True, ""
+
+
+def _filter_valid_shard_dirs(candidates: Sequence[Path]) -> list[Path]:
+    """Отсеивает повреждённые шарды до дедупликации, выводя ``WARNING:`` в ``stderr``."""
+    valid: list[Path] = []
+    for sdir in candidates:
+        ok, reason = check_shard_dir_integrity(sdir)
+        if ok:
+            valid.append(sdir)
+        else:
+            sys.stderr.write(f"WARNING: Пропуск повреждённого шарда {sdir}: {reason}\n")
+    return valid
+
+
+def _notebook_shard_validator_code() -> str:
+    """Возвращает stdlib-код валидации шардов для встраивания в ячейки ноутбуков Kaggle."""
+    return f"""def _check_shard_complete(sdir: Path):
+    mf = sdir / 'manifest.json'
+    tf = sdir / 'tokens.bin'
+    if not mf.is_file():
+        return False, 'отсутствует manifest.json'
+    if not tf.is_file():
+        return False, 'отсутствует tokens.bin'
+    try:
+        meta = json.loads(mf.read_text(encoding='utf-8'))
+        if not isinstance(meta, dict):
+            return False, 'manifest.json не является JSON-объектом'
+        sv = meta.get('schema_version', 1)
+        if isinstance(sv, bool) or int(sv) != 1:
+            return False, f'неподдерживаемая schema_version={{sv!r}}'
+        tok_sz = tf.stat().st_size
+        if 'total_tokens' in meta or 'token_dtype_itemsize' in meta:
+            rt, ri, rw = meta.get('total_tokens', 0), meta.get('token_dtype_itemsize', {_TOKEN_RECORD_BYTES}), meta.get('total_waves', 0)
+            if isinstance(rt, bool) or isinstance(ri, bool) or isinstance(rw, bool):
+                return False, 'некорректные булевы счётчики в manifest.json'
+            tt, isz, tw = int(rt), int(ri), int(rw)
+            if tt <= 0 or isz != {_TOKEN_RECORD_BYTES}:
+                return False, f'некорректный заголовок токенов (total_tokens={{tt}}, itemsize={{isz}})'
+            exp_t = tt * isz
+            if tok_sz != exp_t:
+                return False, f'некорректный размер tokens.bin: {{tok_sz}} != {{exp_t}}'
+            if tw < 0:
+                return False, f'некорректное число волн (total_waves={{tw}})'
+            if tw > 0:
+                wf = sdir / 'waves.fp16.bin'
+                if not wf.is_file():
+                    return False, f'отсутствует waves.fp16.bin для total_waves={{tw}}'
+                exp_w = tw * {_WAVE_WINDOW_BYTES}
+                act_w = wf.stat().st_size
+                if act_w != exp_w:
+                    return False, f'некорректный размер waves.fp16.bin: {{act_w}} != {{exp_w}}'
+        else:
+            if tok_sz <= 0:
+                return False, 'пустой tokens.bin (0 байт)'
+            wf = sdir / 'waves.fp16.bin'
+            if wf.is_file() and wf.stat().st_size <= 0:
+                return False, 'пустой waves.fp16.bin (0 байт)'
+    except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+        return False, f'ошибка чтения шарда: {{exc}}'
+    return True, ''
+
+def _filter_valid_shards(candidates):
+    valid = []
+    for sdir in candidates:
+        ok, reason = _check_shard_complete(sdir)
+        if ok:
+            valid.append(sdir)
+        else:
+            sys.stderr.write(f'WARNING: Пропуск повреждённого шарда {{sdir}}: {{reason}}\\n')
+    return valid"""
+
+
 def resolve_pretrain_shard_dirs(root_path: Path) -> list[Path]:
-    """Отбирает шарды для обучения/Этапа 3: исключает ``events.parquet`` и дубли ``dataset_id``.
+    """Отбирает валидные шарды для обучения/Этапа 3: исключает битые, ``events.parquet`` и дубли.
 
     Args:
         root_path: Каталог одного шарда или мульти-шардового датасета Kaggle.
 
     Returns:
-        Отсортированный список уникальных по ``dataset_id`` директорий шардов.
+        Отсортированный список уникальных по ``dataset_id`` валидных директорий шардов.
     """
     if (root_path / "manifest.json").is_file():
-        return [root_path]
+        return _filter_valid_shard_dirs([root_path])
     if not root_path.exists():
         return []
-    found = sorted(mf.parent for mf in root_path.rglob("manifest.json"))
+    found = _filter_valid_shard_dirs(sorted(mf.parent for mf in root_path.rglob("manifest.json")))
     if not found:
         return []
     pretrain_only = [d for d in found if not (d / "events.parquet").is_file()]
@@ -137,7 +269,7 @@ def resolve_eval_shards_with_regimes(
     root_path: Path,
     default_regime: str = "intraop_fast",
 ) -> list[tuple[Path, str]]:
-    """Находит оценочные шарды с ``events.parquet`` и подбирает им канонический пресет режима.
+    """Находит валидные оценочные шарды с ``events.parquet`` и подбирает им пресет режима.
 
     Args:
         root_path: Каталог одного шарда или мульти-шардового датасета Kaggle.
@@ -147,10 +279,10 @@ def resolve_eval_shards_with_regimes(
         Список пар ``(путь_к_шарду, имя_режима)``.
     """
     if (root_path / "manifest.json").is_file():
-        return [(root_path, default_regime)]
+        return [(d, default_regime) for d in _filter_valid_shard_dirs([root_path])]
     if not root_path.exists():
         return []
-    found = sorted(mf.parent for mf in root_path.rglob("manifest.json"))
+    found = _filter_valid_shard_dirs(sorted(mf.parent for mf in root_path.rglob("manifest.json")))
     if not found:
         return []
     if len(found) == 1:
@@ -641,14 +773,18 @@ if resume_src is not None:
     print('Resumed from:', resume_src)
 
 effective_hours = DEFAULT_MAX_HOURS
+{_notebook_shard_validator_code()}
 def _resolve_pretrain_dirs(mount_candidates):
     for raw_root in mount_candidates:
         root_path = Path(raw_root)
         if not root_path.exists():
             continue
         if (root_path / 'manifest.json').is_file():
-            return [root_path]
-        found = sorted(mf.parent for mf in root_path.rglob('manifest.json'))
+            valid_single = _filter_valid_shards([root_path])
+            if valid_single:
+                return valid_single
+            continue
+        found = _filter_valid_shards(sorted(mf.parent for mf in root_path.rglob('manifest.json')))
         if not found:
             continue
         # Исключаем оценочные шарды с events.parquet и дубликаты одного dataset_id.
@@ -849,6 +985,8 @@ from pathlib import Path
 
 _REGIME_BY_DS = {_EVAL_REGIME_BY_DATASET_ID!r}
 
+{_notebook_shard_validator_code()}
+
 def _read_ds_id(shard_dir: Path) -> str:
     try:
         return str(json.loads((shard_dir / 'manifest.json').read_text(encoding='utf-8')).get('dataset_id', '')).strip() or shard_dir.name
@@ -859,9 +997,12 @@ def _resolve_single_shard(mount_candidates, label: str) -> Path:
     for raw_root in mount_candidates:
         root_path = Path(raw_root)
         if (root_path / 'manifest.json').is_file():
-            return root_path
+            valid_single = _filter_valid_shards([root_path])
+            if valid_single:
+                return valid_single[0]
+            continue
         if root_path.exists():
-            found = sorted(mf.parent for mf in root_path.rglob('manifest.json'))
+            found = _filter_valid_shards(sorted(mf.parent for mf in root_path.rglob('manifest.json')))
             if len(found) == 1:
                 return found[0]
             if len(found) > 1:
@@ -872,9 +1013,12 @@ def _resolve_stage3_shards(mount_candidates):
     for raw_root in mount_candidates:
         root_path = Path(raw_root)
         if (root_path / 'manifest.json').is_file():
-            return [root_path]
+            valid_single = _filter_valid_shards([root_path])
+            if valid_single:
+                return valid_single
+            continue
         if root_path.exists():
-            found = sorted(mf.parent for mf in root_path.rglob('manifest.json'))
+            found = _filter_valid_shards(sorted(mf.parent for mf in root_path.rglob('manifest.json')))
             if not found:
                 continue
             pretrain_only = [d for d in found if not (d / 'events.parquet').is_file()]
@@ -892,9 +1036,12 @@ def _resolve_eval_targets(mount_candidates, default_regime: str):
     for raw_root in mount_candidates:
         root_path = Path(raw_root)
         if (root_path / 'manifest.json').is_file():
-            return [(root_path, default_regime, False)]
+            valid_single = _filter_valid_shards([root_path])
+            if valid_single:
+                return [(valid_single[0], default_regime, False)]
+            continue
         if root_path.exists():
-            found = sorted(mf.parent for mf in root_path.rglob('manifest.json'))
+            found = _filter_valid_shards(sorted(mf.parent for mf in root_path.rglob('manifest.json')))
             if not found:
                 continue
             if len(found) == 1:
