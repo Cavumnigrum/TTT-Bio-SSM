@@ -19,12 +19,14 @@ from medaittt.shards.adapters import (
 )
 from medaittt.shards.download.converters import (
     BidmcWaveAdapter,
+    StanfordPhase2StreamingAdapter,
+    VitalDBWaveAdapter,
+    WildPPGWaveAdapter,
     convert_big_ideas_files,
     convert_perheart_archives,
     convert_sleep_edfx_files,
     convert_stanford_covid_zip,
     convert_tolife_zip,
-    convert_wildppg_mat,
     download_bidmc_files,
     fetch_and_convert_vitaldb,
     prepare_cinc2019_psv,
@@ -65,8 +67,8 @@ DATASET_REGISTRY: dict[str, DownloadDatasetSpec] = {
         approx_size="~1-2 MB/case",
         license_name="CC-BY-NC-SA-4.0",
         works_with_shifted_clock=True,
-        description="VitalDB (api.vitaldb.net gzip REST, скрытый ART_MBP и цензура вазопрессоров)",
-        default_max_subjects=30,
+        description="VitalDB (параллельный gzip REST, волны SNUADC 500->32 Гц без ART, скрытый ART_MBP)",
+        default_max_subjects=200,
     ),
     "wildppg": DownloadDatasetSpec(
         key="wildppg",
@@ -74,7 +76,7 @@ DATASET_REGISTRY: dict[str, DownloadDatasetSpec] = {
         approx_size="603 MB",
         license_name="CC-BY-NC-SA-4.0",
         works_with_shifted_clock=True,
-        description="WildPPG ETH Zürich (WildPPG.mat на HuggingFace, 16 участников, 216 ч)",
+        description="WildPPG ETH Zürich (4 PPG 25->32 Гц + 4 IMU + 4 Temp + высота, 16 участников, 216 ч)",
     ),
     "stanford_covid": DownloadDatasetSpec(
         key="stanford_covid",
@@ -83,6 +85,14 @@ DATASET_REGISTRY: dict[str, DownloadDatasetSpec] = {
         license_name="CC-BY-4.0",
         works_with_shifted_clock=True,
         description="Stanford COVID-19 Wearables Phase 1 (Google Cloud Storage)",
+    ),
+    "stanford_covid_phase2": DownloadDatasetSpec(
+        key="stanford_covid_phase2",
+        tier="tier0",
+        approx_size="5.2 GB",
+        license_name="CC-BY-4.0",
+        works_with_shifted_clock=True,
+        description="Stanford COVID-19 Phase 2 (потоково >1000 участников Fitbit/Apple Watch без распаковки 30 ГБ)",
     ),
     "perheart": DownloadDatasetSpec(
         key="perheart",
@@ -141,12 +151,20 @@ BUNDLE_REGISTRY: dict[str, tuple[tuple[str, str, bool, int | None], ...]] = {
         ("wildppg", "wildppg", False, None),
         ("stanford_covid", "stanford_covid", False, None),
     ),
+    "tier0_maxi": (
+        ("wildppg", "wildppg", False, None),
+        ("vitaldb_pretrain", "vitaldb", False, 300),
+        ("stanford_covid", "stanford_covid", False, None),
+    ),
 }
 
 _WILDPPG_MAT_URL: str = "https://huggingface.co/datasets/eth-siplab/WildPPG/resolve/main/WildPPG.mat"
 _TOLIFE_ZIP_URL: str = "https://zenodo.org/api/records/23263785/files/index.zip/content"
 _STANFORD_PHASE1_URL: str = (
     "https://storage.googleapis.com/gbsc-gcp-project-ipop_public/COVID-19/COVID-19-Wearables.zip"
+)
+_STANFORD_PHASE2_URL: str = (
+    "https://storage.googleapis.com/gbsc-gcp-project-ipop_public/COVID-19-Phase2/COVID-19-Phase2-Wearables.zip"
 )
 _PERHEART_MEDICAL_URL: str = "https://zenodo.org/api/records/17459937/files/medical.zip/content"
 _PERHEART_WRIST_URL: str = "https://zenodo.org/api/records/17459937/files/wrist.zip/content"
@@ -191,6 +209,8 @@ def download_and_compile_dataset(
     dt_sec: float | None = None,
     write_events: bool = True,
     metadata_csv: Path | None = None,
+    include_waves: bool = True,
+    max_workers: int = 8,
     download_fn: UrlDownloadFn | None = None,
     fetch_bytes_fn: BytesFetchFn | None = None,
 ) -> Path:
@@ -205,6 +225,8 @@ def download_and_compile_dataset(
         dt_sec: Необязательный шаг биннинга в секундах.
         write_events: Записывать ли изолированный ``events.parquet``.
         metadata_csv: Опциональный CSV с ``symptom_onset`` для ``stanford_covid``.
+        include_waves: Сохранять ли сырые волны ``waves.fp16.bin`` (``WildPPG`` и ``VitalDB``).
+        max_workers: Число потоков параллельной подкачки треков ``VitalDB``.
         download_fn: Подмена потокового скачивания файлов для локальных тестов.
         fetch_bytes_fn: Подмена загрузки байтов для локальных тестов.
 
@@ -231,18 +253,27 @@ def download_and_compile_dataset(
         convert_tolife_zip(zip_path, tabular_dir, max_subjects=eff_max)
         adapter = TolifeCopdAdapter(tabular_dir, dt_target_sec=dt_sec)
     elif dataset_key == "vitaldb":
-        n_cases = 30 if eff_max is None else eff_max
-        fetch_and_convert_vitaldb(cache_root / "api", tabular_dir, fetch_bytes_fn=fb, max_subjects=n_cases)
-        adapter = VitalDBAdapter(tabular_dir, dt_target_sec=30.0 if dt_sec is None else dt_sec)
+        n_cases = 200 if eff_max is None else eff_max
+        # Очищаем только скомпилированные таблицы, сохраняя кэш скачанных треков api/tracks/.
+        if tabular_dir.exists():
+            shutil.rmtree(tabular_dir, ignore_errors=True)
+        fetch_and_convert_vitaldb(
+            cache_root / "api",
+            tabular_dir,
+            fetch_bytes_fn=fb,
+            max_subjects=n_cases,
+            include_waves=include_waves,
+            max_workers=max_workers,
+        )
+        adapter = VitalDBWaveAdapter(tabular_dir, dt_target_sec=30.0 if dt_sec is None else dt_sec)
     elif dataset_key == "wildppg":
         mat_path = dl(_WILDPPG_MAT_URL, cache_root / "WildPPG.mat")
-        convert_wildppg_mat(
+        adapter = WildPPGWaveAdapter(
             mat_path,
-            tabular_dir,
             max_subjects=eff_max,
-            bin_dt_sec=15.0 if dt_sec is None else dt_sec,
+            dt_target_sec=dt_sec,
+            include_waves=include_waves,
         )
-        adapter = WearablePretrainAdapter(tabular_dir, dataset_id="wildppg", dt_target_sec=dt_sec)
     elif dataset_key == "stanford_covid":
         zip_path = dl(_STANFORD_PHASE1_URL, cache_root / "COVID-19-Wearables.zip")
         convert_stanford_covid_zip(
@@ -252,10 +283,14 @@ def download_and_compile_dataset(
             max_subjects=eff_max,
             bin_dt_sec=300.0 if dt_sec is None else dt_sec,
         )
-        adapter = (
-            StanfordCovidAdapter(tabular_dir, dt_target_sec=dt_sec)
-            if write_events
-            else WearablePretrainAdapter(tabular_dir, dataset_id="stanford_covid", dt_target_sec=dt_sec)
+        # Всегда сохраняем RHR/Steps/Sleep в u_exo; события подавляет флаг write_events.
+        adapter = StanfordCovidAdapter(tabular_dir, dt_target_sec=dt_sec)
+    elif dataset_key == "stanford_covid_phase2":
+        zip_path = dl(_STANFORD_PHASE2_URL, cache_root / "COVID-19-Phase2-Wearables.zip")
+        adapter = StanfordPhase2StreamingAdapter(
+            zip_path,
+            max_subjects=eff_max,
+            bin_dt_sec=300.0 if dt_sec is None else dt_sec,
         )
     elif dataset_key == "perheart":
         med_zip = dl(_PERHEART_MEDICAL_URL, cache_root / "medical.zip")
@@ -313,6 +348,8 @@ def download_bundle(
     raw_cache_root: Path | None = None,
     keep_raw: bool = False,
     max_subjects: int | None = None,
+    include_waves: bool = True,
+    max_workers: int = 8,
     download_fn: UrlDownloadFn | None = None,
     fetch_bytes_fn: BytesFetchFn | None = None,
 ) -> dict[str, Path]:
@@ -336,6 +373,8 @@ def download_bundle(
             keep_raw=keep_for_reuse,
             max_subjects=eff_max,
             write_events=write_events,
+            include_waves=include_waves,
+            max_workers=max_workers,
             download_fn=download_fn,
             fetch_bytes_fn=fetch_bytes_fn,
         )

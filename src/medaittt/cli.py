@@ -38,7 +38,7 @@ def _resolve_clinical_rule(
     if dataset_id == "wichers_csd":
         return "skip"
     # Для синтетики и Stanford COVID нет полного набора витальных каналов NEWS2.
-    if dataset_id.startswith("synthetic") or dataset_id == "stanford_covid":
+    if dataset_id.startswith("synthetic") or dataset_id in {"stanford_covid", "stanford_covid_phase2"}:
         return "nightsignal"
     return "news2"
 
@@ -140,6 +140,8 @@ def _cmd_download(args: argparse.Namespace) -> int:
             raw_cache_root=Path(args.raw_cache_dir) if args.raw_cache_dir else None,
             keep_raw=bool(args.keep_raw),
             max_subjects=args.max_subjects,
+            include_waves=not args.no_waves,
+            max_workers=args.workers,
         )
         for name, shard_path in results.items():
             print(f"Бандл {args.bundle}/{name} сохранён: {shard_path}")
@@ -154,6 +156,8 @@ def _cmd_download(args: argparse.Namespace) -> int:
         dt_sec=args.dt_sec,
         write_events=not args.no_events,
         metadata_csv=Path(args.metadata_csv) if args.metadata_csv else None,
+        include_waves=not args.no_waves,
+        max_workers=args.workers,
     )
     print(f"Датасет {args.dataset} скачан и скомпилирован: {shard_dir}")
     return 0
@@ -451,7 +455,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dl.add_argument("--dataset", default=None, help="Ключ датасета (tolife_copd, vitaldb, wildppg, bidmc, ...).")
     p_dl.add_argument(
         "--bundle",
-        choices=("local_instant", "tier0_wearables"),
+        choices=("local_instant", "tier0_wearables", "tier0_maxi"),
         default=None,
         help="Пакетная загрузка согласованного набора шардов.",
     )
@@ -461,6 +465,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_dl.add_argument("--max-subjects", type=int, default=None, help="Ограничение числа субъектов/операций.")
     p_dl.add_argument("--dt-sec", type=float, default=None, help="Переопределение шага биннинга в секундах.")
     p_dl.add_argument("--no-events", action="store_true", help="Не записывать events.parquet.")
+    p_dl.add_argument("--no-waves", action="store_true", help="Не сохранять сырые волны waves.fp16.bin (WildPPG/VitalDB).")
+    p_dl.add_argument("--workers", type=int, default=8, help="Число потоков загрузки треков VitalDB.")
     p_dl.add_argument("--metadata-csv", default=None, help="Опциональный CSV с symptom_onset для stanford_covid.")
     p_dl.set_defaults(func=_cmd_download)
 

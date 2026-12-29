@@ -2,6 +2,9 @@
 
 from medaittt.shards.download.converters import (
     BidmcWaveAdapter,
+    StanfordPhase2StreamingAdapter,
+    VitalDBWaveAdapter,
+    WildPPGWaveAdapter,
     convert_big_ideas_files,
     convert_perheart_archives,
     convert_sleep_edfx_files,
@@ -35,7 +38,10 @@ __all__ = [
     "BidmcWaveAdapter",
     "BytesFetchFn",
     "DownloadDatasetSpec",
+    "StanfordPhase2StreamingAdapter",
     "UrlDownloadFn",
+    "VitalDBWaveAdapter",
+    "WildPPGWaveAdapter",
     "convert_big_ideas_files",
     "convert_perheart_archives",
     "convert_sleep_edfx_files",

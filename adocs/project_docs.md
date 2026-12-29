@@ -33,7 +33,7 @@
 | Команда | Назначение |
 | :--- | :--- |
 | `medaittt shard` | Компиляция локального Open Access адаптера или синтетики (`--synthetic`) в `ShardFormat v1` и `events.parquet` |
-| `medaittt download` | Безопасное HTTPS-скачивание (`--list`, `--dataset`, `--bundle`) и конвертация `.mat` (`WildPPG`), `.edf` (`Sleep-EDF`), `.zip` (`TOLIFE`, `Stanford COVID`, `PerHeart`), `gzip REST` (`VitalDB`), `BIDMC` (волны 125→32 Гц), `CinC 2019`, `BIG IDEAs` напрямую в `ShardFormat v1` |
+| `medaittt download` | Безопасное HTTPS-скачивание (`--list`, `--dataset`, `--bundle local_instant\|tier0_wearables\|tier0_maxi`, `--no-waves`, `--workers`) и конвертация: `WildPPGWaveAdapter` (4 PPG 25→32 Гц + 4 IMU + 4 Temp + высота), параллельный `VitalDBWaveAdapter` (`SNUADC` 500→32 Гц без `ART` + кэш треков), потоковый `StanfordPhase2StreamingAdapter` (ZIP64 без распаковки 30 ГБ), `.edf` (`Sleep-EDF`), `.zip` (`TOLIFE`, `Stanford COVID`, `PerHeart`), `BIDMC` (волны 125→32 Гц), `CinC 2019`, `BIG IDEAs` напрямую в `ShardFormat v1` |
 | `medaittt train-session` | Сессия обучения Этапа 1 или 2 с атомарными чекпоинтами `checkpoint.pt`, `session.json`, `metrics.jsonl` |
 | `medaittt calibrate-stage3` | Калибровка Gradient-SVD базиса, диагонали Фишера `F0` и таблицы Engram (`stage3_artifacts.pt`) |
 | `medaittt eval-benchmark` | Бенчмарк 7 конфигураций §5.7, ранг-скан с `FLR`, выбор правила `--clinical-rule auto\|news2\|nightsignal` |

@@ -288,7 +288,8 @@ def test_stanford_bidmc_waves_edf_and_cli_lazy_imports(tmp_path: Path) -> None:
     from medaittt.cli import main as cli_main
 
     assert cli_main(["download", "--list"]) == 0
-    assert len(DATASET_REGISTRY) == 9
+    assert len(DATASET_REGISTRY) == 10
+    assert "stanford_covid_phase2" in DATASET_REGISTRY
     proc = subprocess.run(
         [
             sys.executable,
@@ -483,3 +484,256 @@ def test_http_416_without_content_range_probes_total_and_2d_inf_no_warning(tmp_p
     assert len(caught) == 0, f"Неожиданные предупреждения NumPy: {caught}"
     assert math.isclose(float(binned[0]), 4.0, abs_tol=1e-6)
     assert np.isnan(binned[1])
+
+
+def test_wildppg_wave_adapter_preserves_4ch_waves_imu_temp_and_altitude(tmp_path: Path) -> None:
+    """WildPPGWaveAdapter сохраняет 4-канальные волны 25->32 Гц, IMU, Temp и высоту в u_exo."""
+    mat_src = tmp_path / "wildppg_full.mat"
+    n_subj, n_win = 2, 12
+    t_grid = np.linspace(0.0, 8.0, 200, endpoint=False, dtype=np.float64)
+
+    def _make_cells(builder: object) -> np.ndarray:
+        cells = np.empty((n_subj, 1), dtype=object)
+        for s_idx in range(n_subj):
+            cells[s_idx, 0] = builder(s_idx)  # type: ignore[operator]
+        return cells
+
+    def _ppg_wave(phase: float) -> np.ndarray:
+        rows = np.tile(np.sin(2.0 * np.pi * 1.2 * t_grid + phase), (n_win, 1))
+        rows[3, :] = np.nan
+        rows[3, :10] = np.inf
+        return rows
+
+    payload = {
+        "data_bpm_values": _make_cells(lambda s: np.full((n_win, 1), 70.0 + s * 5.0, dtype=np.float64)),
+        "data_ppg_wrist": _make_cells(lambda s: _ppg_wave(0.0 + s)),
+        "data_ppg_chest": _make_cells(lambda s: _ppg_wave(0.5 + s)),
+        "data_ppg_head": _make_cells(lambda s: _ppg_wave(1.0 + s)),
+        "data_ppg_ankle": _make_cells(lambda s: _ppg_wave(1.5 + s)),
+        "data_temp_wrist": _make_cells(lambda _s: np.full((n_win, 1), 31.0, dtype=np.float64)),
+        "data_temp_chest": _make_cells(lambda _s: np.full((n_win, 1), 33.5, dtype=np.float64)),
+        "data_temp_head": _make_cells(lambda _s: np.full((n_win, 1), 32.0, dtype=np.float64)),
+        "data_temp_ankle": _make_cells(lambda _s: np.full((n_win, 1), 29.5, dtype=np.float64)),
+        "data_imu_wrist": _make_cells(lambda _s: np.full((n_win, 1), 0.95, dtype=np.float64)),
+        "data_imu_chest": _make_cells(lambda _s: np.full((n_win, 1), 1.02, dtype=np.float64)),
+        "data_imu_head": _make_cells(lambda _s: np.full((n_win, 1), 0.98, dtype=np.float64)),
+        "data_imu_ankle": _make_cells(lambda _s: np.full((n_win, 1), 1.15, dtype=np.float64)),
+        "data_altitude_values": _make_cells(lambda _s: np.full((n_win, 1), 1200.0, dtype=np.float64)),
+    }
+    scipy.io.savemat(str(mat_src), payload)
+
+    def _fake_dl(_url: str, dst: Path) -> Path:
+        dst.write_bytes(mat_src.read_bytes())
+        return dst
+
+    shard_dir = download_and_compile_dataset(
+        "wildppg",
+        tmp_path / "w_shard",
+        write_events=False,
+        download_fn=_fake_dl,
+    )
+    assert (shard_dir / "waves.fp16.bin").is_file()
+    with TokenShardReader(shard_dir) as reader:
+        assert len(reader.list_subjects()) == n_subj
+        batch = reader.read_window(0, 0, n_win)
+        assert math.isclose(float(batch.t_sec[-1]), 88.0, abs_tol=1e-6)
+        valid_steps = [i for i in range(n_win) if i != 3]
+        # Окно 3 полностью состоит из NaN/Inf, поэтому PPG_MEAN (канал 1) там честно помечен пропуском.
+        assert float(batch.m_num[3, 1]) == 0.0
+        assert bool((batch.m_num[valid_steps] == 1.0).all())
+        assert bool((batch.m_num[:, [0, 2, 3, 4, 5, 6, 7]] == 1.0).all())
+        assert math.isclose(float(batch.x_num[0, 0]), 70.0, abs_tol=1e-4)
+        assert math.isclose(float(batch.x_num[0, 2]), 31.0, abs_tol=1e-4)
+        assert math.isclose(float(batch.x_num[0, 3]), 33.5, abs_tol=1e-4)
+        assert math.isclose(float(batch.x_num[0, 4]), 32.0, abs_tol=1e-4)
+        assert math.isclose(float(batch.x_num[0, 5]), 0.95, abs_tol=1e-4)
+        assert math.isclose(float(batch.x_num[0, 6]), 1.02, abs_tol=1e-4)
+        assert math.isclose(float(batch.x_num[0, 7]), 1.15, abs_tol=1e-4)
+
+        assert math.isclose(float(batch.u_exo[0, 8]), 0.95, abs_tol=1e-4)
+        assert math.isclose(float(batch.u_exo[0, 9]), 1.15, abs_tol=1e-4)
+        assert math.isclose(float(batch.u_exo[0, 10]), 1.2, abs_tol=1e-4)
+        assert math.isclose(float(batch.u_exo[0, 11]), 2.5, abs_tol=1e-4)
+        assert bool((batch.m_exo[:, 1:4] == 1.0).all())
+
+        assert tuple(batch.x_wave.shape) == (n_win, 4, 320)
+        assert float(batch.m_wave[3]) == 0.0
+        valid_steps = [i for i in range(n_win) if i != 3]
+        assert bool((batch.m_wave[valid_steps] == 1.0).all())
+        waves_np = batch.x_wave[valid_steps].numpy()
+        assert np.all(np.isfinite(waves_np))
+        for ch_idx in range(4):
+            assert float(np.std(waves_np[:, ch_idx, :])) > 0.1
+        # Каузальная склейка 2 с префикса + 8 с текущего окна заполняет хвост 256:320 ненулевыми значениями.
+        assert float(np.std(batch.x_wave[1, :, 256:320].numpy())) > 0.1
+
+    no_wave_dir = download_and_compile_dataset(
+        "wildppg",
+        tmp_path / "w_shard_nowave",
+        write_events=False,
+        include_waves=False,
+        download_fn=_fake_dl,
+    )
+    assert not (no_wave_dir / "waves.fp16.bin").exists()
+
+
+def test_vitaldb_implicit_500hz_waves_parallel_cache_and_no_art_leak(tmp_path: Path) -> None:
+    """VitalDB парсит implicit 500 Гц волны, кэширует треки и никогда не запрашивает SNUADC/ART."""
+    cases_csv = "caseid,subjectid\n1,100\n"
+    trks_csv = (
+        "caseid,tname,tid\n"
+        "1,Solar8000/HR,tid_hr\n"
+        "1,Solar8000/PLETH_SPO2,tid_spo2\n"
+        "1,Solar8000/ART_MBP,tid_mbp\n"
+        "1,SNUADC/PLETH,tid_pleth\n"
+        "1,SNUADC/ECG_II,tid_ecg\n"
+        "1,SNUADC/ART,tid_snuadc_art\n"
+    )
+    hr_csv = "Time,Solar8000/HR\n0,72\n30,74\n60,76\n"
+    spo2_csv = "Time,Solar8000/PLETH_SPO2\n0,98\n30,97\n60,99\n"
+    mbp_csv = "Time,Solar8000/ART_MBP\n0,85\n30,82\n60,84\n"
+
+    # Реальный implicit-timestamp формат VitalDB: t0, t1 определяют dt=0.002 (500 Гц), далее ",val".
+    n_samples = 60 * 500 + 10
+    pleth_lines = ["Time,SNUADC/PLETH", "0,", "0.002,"]
+    ecg_lines = ["Time,SNUADC/ECG_II", "0,0.0", "0.002,0.02"]
+    for i in range(2, n_samples):
+        pleth_lines.append(f",{50.0 + 15.0 * math.sin(i * 0.02):.3f}")
+        ecg_lines.append(f",{0.8 * math.sin(i * 0.05):.3f}")
+    art_lines = ["Time,SNUADC/ART", "0,99.0", "0.002,99.0"] + [",99.0"] * 100
+
+    blobs = {
+        "https://api.vitaldb.net/cases": gzip.compress(cases_csv.encode("utf-8")),
+        "https://api.vitaldb.net/trks": gzip.compress(trks_csv.encode("utf-8")),
+        "https://api.vitaldb.net/tid_hr": gzip.compress(hr_csv.encode("utf-8")),
+        "https://api.vitaldb.net/tid_spo2": gzip.compress(spo2_csv.encode("utf-8")),
+        "https://api.vitaldb.net/tid_mbp": gzip.compress(mbp_csv.encode("utf-8")),
+        "https://api.vitaldb.net/tid_pleth": gzip.compress(("\n".join(pleth_lines) + "\n").encode("utf-8")),
+        "https://api.vitaldb.net/tid_ecg": gzip.compress(("\n".join(ecg_lines) + "\n").encode("utf-8")),
+        "https://api.vitaldb.net/tid_snuadc_art": gzip.compress(("\n".join(art_lines) + "\n").encode("utf-8")),
+    }
+    requested_urls: list[str] = []
+
+    def _fetch(url: str) -> bytes:
+        requested_urls.append(url)
+        return blobs[url]
+
+    cache_dir = tmp_path / "v_cache"
+    shard_dir = download_and_compile_dataset(
+        "vitaldb",
+        tmp_path / "v_shard",
+        raw_cache_dir=cache_dir,
+        keep_raw=True,
+        max_subjects=1,
+        write_events=True,
+        include_waves=True,
+        max_workers=4,
+        fetch_bytes_fn=_fetch,
+    )
+    assert "https://api.vitaldb.net/tid_snuadc_art" not in requested_urls
+    assert (shard_dir / "waves.fp16.bin").is_file()
+    assert (cache_dir / "api" / "tracks" / "tid_pleth.gz").is_file()
+    assert (cache_dir / "api" / "tracks" / "tid_ecg.gz").is_file()
+
+    with TokenShardReader(shard_dir) as reader:
+        n_tok = reader.list_subjects()[0].n_tokens
+        batch = reader.read_window(0, 0, n_tok)
+        assert tuple(batch.x_wave.shape) == (n_tok, 4, 320)
+        assert bool((batch.m_wave >= 0.5).any())
+        valid_waves = batch.x_wave[batch.m_wave > 0.5].numpy()
+        assert np.all(np.isfinite(valid_waves))
+        assert not np.any(np.isclose(valid_waves, 99.0, atol=1.0))
+        # Каналы 5 (PLETH_AMP) и 6 (ECG_AMP) рассчитаны из 32 Гц волн.
+        assert bool((batch.m_num[:, 5] > 0.5).any())
+        assert bool((batch.m_num[:, 6] > 0.5).any())
+
+    # Повторный запуск с тем же raw_cache_dir не должен делать сетевых запросов к трекам.
+    requested_urls.clear()
+    download_and_compile_dataset(
+        "vitaldb",
+        tmp_path / "v_shard_cached",
+        raw_cache_dir=cache_dir,
+        keep_raw=True,
+        max_subjects=1,
+        write_events=True,
+        include_waves=True,
+        max_workers=4,
+        fetch_bytes_fn=_fetch,
+    )
+    assert requested_urls == []
+
+
+def test_stanford_phase2_streaming_handles_blank_first_line_and_nonfitbit_schema(tmp_path: Path) -> None:
+    """StanfordPhase2StreamingAdapter потоково читает CSV с пустой 1-й строкой и отклоняет Zip Slip."""
+    p2_zip = tmp_path / "phase2.zip"
+    with zipfile.ZipFile(p2_zip, "w") as zf:
+        zf.writestr(
+            "COVID-19-Phase2-Wearables/P100001/Orig_Fitbit_HR.csv",
+            "\n"
+            "datetime,heartrate\n"
+            "2027-11-06 01:00:00,62\n"
+            "2027-11-06 01:02:00,10\n"
+            "2027-11-06 01:05:00,300\n"
+            "2027-11-06 10:00:00,84\n",
+        )
+        zf.writestr(
+            "COVID-19-Phase2-Wearables/P100001/Orig_Fitbit_ST.csv",
+            "\n"
+            "datetime,steps\n"
+            "2027-11-06 01:00:00,0\n"
+            "2027-11-06 01:05:00,0\n"
+            "2027-11-06 10:00:00,120\n",
+        )
+        zf.writestr(
+            "COVID-19-Phase2-Wearables/P100002/Orig_NonFitbit_HR.csv",
+            "\n"
+            "device,datetime,heartrate\n"
+            "HK Apple Watch,2023-08-31 02:00:00,58\n"
+            "HK Apple Watch,2023-08-31 09:00:00,79\n",
+        )
+        zf.writestr(
+            "COVID-19-Phase2-Wearables/P100002/Orig_NonFitbit_ST.csv",
+            "\n"
+            "device,start_datetime,end_datetime,steps\n"
+            "HK Apple Watch,2023-08-31 02:00:00,2023-08-31 02:02:00,0\n"
+            "HK Apple Watch,2023-08-31 09:00:00,2023-08-31 09:03:00,65\n",
+        )
+
+    cache_dir = tmp_path / "p2_cache"
+    shard_dir = download_and_compile_dataset(
+        "stanford_covid_phase2",
+        tmp_path / "p2_shard",
+        raw_cache_dir=cache_dir,
+        write_events=False,
+        download_fn=lambda _url, dst: (dst.write_bytes(p2_zip.read_bytes()) and dst) or dst,
+    )
+    # Проверяем отсутствие распакованных CSV на диске (потоковое чтение ZIP).
+    assert list(cache_dir.rglob("*.csv")) == []
+    with TokenShardReader(shard_dir) as reader:
+        entries = reader.list_subjects()
+        assert [e.subject_id for e in entries] == ["P100001", "P100002"]
+        b0 = reader.read_window(0, 0, entries[0].n_tokens)
+        assert math.isclose(float(b0.x_num[0, 0]), 62.0, abs_tol=1e-4)
+        assert math.isclose(float(b0.x_num[0, 1]), 62.0, abs_tol=1e-4)
+        assert math.isclose(float(b0.u_exo[0, 8]), 0.0, abs_tol=1e-4)
+        assert math.isclose(float(b0.u_exo[-1, 8]), 120.0, abs_tol=1e-4)
+        assert bool((b0.m_exo[:, 1] == 1.0).all())
+        # Нефизиологический пульс 10 и 300 на 01:05 отброшен.
+        assert float(b0.m_num[1, 0]) == 0.0
+
+        b1 = reader.read_window(1, 0, entries[1].n_tokens)
+        assert math.isclose(float(b1.x_num[0, 0]), 58.0, abs_tol=1e-4)
+        assert math.isclose(float(b1.x_num[0, 1]), 58.0, abs_tol=1e-4)
+        assert math.isclose(float(b1.u_exo[-1, 8]), 65.0, abs_tol=1e-4)
+
+    # Проверка защиты от Zip Slip в потоковом ридере Phase 2.
+    evil_zip = tmp_path / "phase2_evil.zip"
+    with zipfile.ZipFile(evil_zip, "w") as zf:
+        zf.writestr("../evil.csv", "datetime,heartrate\n2024-01-01 00:00:00,70\n")
+    with pytest.raises(ValueError, match="Zip Slip"):
+        download_and_compile_dataset(
+            "stanford_covid_phase2",
+            tmp_path / "p2_evil_shard",
+            write_events=False,
+            download_fn=lambda _url, dst: (dst.write_bytes(evil_zip.read_bytes()) and dst) or dst,
+        )
