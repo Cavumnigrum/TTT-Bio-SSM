@@ -1,0 +1,24 @@
+{
+  "status": "RUNNING",
+  "active_slot": "medaittt-train-a",
+  "next_slot": "medaittt-train-b",
+  "remaining_gpu_hours": 30.0,
+  "stage": 1,
+  "global_step": 0,
+  "total_steps": 0,
+  "last_loss": null,
+  "expected_fingerprint": null,
+  "retry_count": 0,
+  "last_session_hours": 10.75,
+  "issue_payload": null,
+  "issue_opened_for_ts": null,
+  "last_decision": "push:medaittt-train-a:10.7500",
+  "history": [
+    {
+      "ts_utc": "2026-12-29T20:10:41.865219+00:00",
+      "event": "push_slot",
+      "detail": "slot=medaittt-train-a, hours=10.75"
+    }
+  ],
+  "updated_at_utc": "2026-12-29T20:10:41.865236+00:00"
+}
