@@ -611,7 +611,11 @@ def test_cli_lazy_imports_and_workflow_injection_safety() -> None:
     # Проверяем, что state_checkout не сохраняет extraheader и не дублирует AUTHORIZATION при push.
     state_block = wf_text.split("Checkout existing autopilot-state branch", 1)[1].split("- name:", 1)[0]
     assert "persist-credentials: false" in state_block
-    # Проверяем, что kaggle-pkg генерируется вне state/ и state-ветка не использует git add -A.
+    # Проверяем, что jobs.autopilot.env не использует запрещённые контексты (runner/steps/job/env).
+    job_env_block = wf_text.split("    env:\n", 1)[1].split("    steps:\n", 1)[0]
+    for forbidden_ctx in ("${{ runner.", "${{ steps.", "${{ job.", "${{ env."):
+        assert forbidden_ctx not in job_env_block, f"Запрещённый контекст {forbidden_ctx} в jobs.autopilot.env"
+    # Проверяем, что kaggle-pkg генерируется вне state/ и KAGGLE_PKG_DIR задан на уровне steps.
     assert "runner.temp" in wf_text
     assert "state/kaggle-pkg" not in wf_text
     assert "git add -A" not in wf_text
@@ -620,9 +624,14 @@ def test_cli_lazy_imports_and_workflow_injection_safety() -> None:
     assert "code/dist/*.whl" not in wf_text
     assert "Prepare Kaggle package and optional wheel deploy" in wf_text
     prep_block = wf_text.split("Prepare Kaggle package and optional wheel deploy", 1)[1].split("- name:", 1)[0]
+    assert "KAGGLE_PKG_DIR: ${{ runner.temp }}/kaggle-pkg" in prep_block
+    assert "KAGGLE_API_TOKEN" in prep_block
     assert "medaittt kaggle-make" in prep_block
     assert "if: github.event_name" not in prep_block
     assert "--stage3-shard-slug" in prep_block
+    run_step_block = wf_text.split("- name: Run autopilot step", 1)[1].split("- name:", 1)[0]
+    assert "KAGGLE_PKG_DIR: ${{ runner.temp }}/kaggle-pkg" in run_step_block
+    assert "KAGGLE_API_TOKEN" in run_step_block
     assert "--target-stage" in wf_text
 
     # Проверяем, что ни один run:-блок не интерполирует github.event.inputs напрямую.
@@ -1309,3 +1318,139 @@ def test_autopilot_missing_metadata_and_stage1_to_stage2_transition(tmp_path: Pa
     assert res.state.total_steps == 0
     assert res.state.last_loss is None
     assert res.state.expected_fingerprint is None
+
+
+def test_unified_multishard_dataset_filters_eval_deduplicates_and_runs_eval(tmp_path: Path) -> None:
+    """Единый датасет отсекает ``events.parquet``, дедуплицирует ``dataset_id`` и поддерживает подпуть."""
+    import ast
+    from medaittt.kaggle.generator import (
+        resolve_eval_shards_with_regimes,
+        resolve_pretrain_shard_dirs,
+    )
+
+    gen = KagglePackageGenerator("alerov")
+    kernels = gen.generate_ping_pong_kernels(
+        tmp_path / "kernels",
+        shard_dataset_slugs=["alerov/medaittt-shards"],
+        eval_shard_slug="alerov/medaittt-shards/vitaldb_eval",
+    )
+    eval_meta = json.loads((kernels["medaittt-eval"] / "kernel-metadata.json").read_text(encoding="utf-8"))
+    # В dataset_sources допустим только двухсегментный slug owner/dataset без /vitaldb_eval.
+    assert eval_meta["dataset_sources"] == ["alerov/medaittt-code", "alerov/medaittt-shards"]
+
+    for slug in ("medaittt-train-init", "medaittt-train-a", "medaittt-train-b", "medaittt-eval"):
+        nb = json.loads((kernels[slug] / f"{slug}.ipynb").read_text(encoding="utf-8"))
+        for cell in nb["cells"]:
+            ast.parse("".join(cell["source"]))
+        install_src = "".join(nb["cells"][0]["source"])
+        assert "/kaggle/input/datasets/" in install_src or "rglob('medaittt-*.whl')" in install_src
+
+    train_src = "".join(
+        json.loads((kernels["medaittt-train-a"] / "medaittt-train-a.ipynb").read_text(encoding="utf-8"))["cells"][1]["source"]
+    )
+    assert "/kaggle/input/datasets/alerov/medaittt-shards" in train_src
+    eval_src = "".join(
+        json.loads((kernels["medaittt-eval"] / "medaittt-eval.ipynb").read_text(encoding="utf-8"))["cells"][1]["source"]
+    )
+    assert "/kaggle/input/medaittt-shards/vitaldb_eval" in eval_src
+    assert "/kaggle/input/datasets/alerov/medaittt-shards/vitaldb_eval" in eval_src
+
+    # Имитируем реальный единый датасет пользователя alerov/medaittt-shards.
+    ds_root = tmp_path / "medaittt-shards"
+
+    def _mk_shard(name: str, dataset_id: str, tok_size: int, *, has_waves: bool = False, has_events: bool = False) -> Path:
+        sdir = ds_root / name
+        sdir.mkdir(parents=True)
+        write_json_utf8_no_bom(sdir / "manifest.json", {"dataset_id": dataset_id, "schema_version": 1})
+        (sdir / "tokens.bin").write_bytes(b"\x00" * tok_size)
+        if has_waves:
+            (sdir / "waves.fp16.bin").write_bytes(b"\x00" * 64)
+        if has_events:
+            (sdir / "events.parquet").write_bytes(b"PAR1")
+        return sdir
+
+    _mk_shard("wildppg", "wildppg", 1024, has_waves=True)
+    _mk_shard("vitaldb_pretrain", "vitaldb", 4096, has_waves=True)
+    _mk_shard("vitaldb_tier0", "vitaldb", 512, has_waves=False)
+    _mk_shard("stanford_covid_phase2", "stanford_covid_phase2", 8192)
+    _mk_shard("vitaldb_eval", "vitaldb", 512, has_events=True)
+    _mk_shard("tolife_copd", "tolife_copd", 256, has_events=True)
+
+    pretrain_dirs = resolve_pretrain_shard_dirs(ds_root)
+    assert [p.name for p in pretrain_dirs] == ["stanford_covid_phase2", "vitaldb_pretrain", "wildppg"]
+
+    eval_pairs = resolve_eval_shards_with_regimes(ds_root, default_regime="intraop_fast")
+    assert [(p.name, reg) for p, reg in eval_pairs] == [
+        ("tolife_copd", "chronic_daily"),
+        ("vitaldb_eval", "intraop_fast"),
+    ]
+
+
+def test_autopilot_cold_start_strips_missing_kernel_source_and_preserves_cli_stderr(tmp_path: Path) -> None:
+    """На холодном старте сбрасывает отсутствующий ``kernel_sources``; при ``global_step > 0`` — не трогает."""
+    kernels_dir = _make_fake_kaggle_dir(tmp_path)
+    state_path = tmp_path / "cold_state.json"
+    write_json_utf8_no_bom(
+        state_path,
+        AutopilotState(
+            status="IDLE",
+            active_slot="medaittt-train-a",
+            next_slot="medaittt-train-a",
+            global_step=0,
+            last_loss=None,
+            remaining_gpu_hours=20.0,
+        ).to_dict(),
+    )
+    push_attempts: list[list[str]] = []
+
+    def cold_cli(cmd: list[str]) -> str:
+        if cmd[:3] == ["kaggle", "kernels", "push"]:
+            meta_file = Path(cmd[-1]) / "kernel-metadata.json"
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            push_attempts.append(list(meta.get("kernel_sources", [])))
+            if meta.get("kernel_sources"):
+                raise RuntimeError("404 Not Found: Kernel source tester/medaittt-train-b")
+            return "Kernel pushed"
+        raise AssertionError(f"Неожиданная команда: {cmd}")
+
+    res = AutopilotOrchestrator(
+        state_path=state_path,
+        kernels_dir=kernels_dir,
+        kaggle_username="tester",
+        cli_runner=cold_cli,
+        dry_run=False,
+    ).step(remaining_gpu_hours=20.0)
+    assert res.state.status == "RUNNING"
+    assert push_attempts == [["tester/medaittt-train-b"], []]
+    meta_a_path = kernels_dir / "medaittt-train-a" / "kernel-metadata.json"
+    assert_no_utf8_bom(meta_a_path)
+    assert json.loads(meta_a_path.read_text(encoding="utf-8"))["kernel_sources"] == []
+
+    # При global_step > 0 ошибка push НЕ сбрасывает kernel_sources.
+    warm_kernels_dir = _make_fake_kaggle_dir(tmp_path / "warm")
+    warm_state_path = tmp_path / "warm_state.json"
+    write_json_utf8_no_bom(
+        warm_state_path,
+        AutopilotState(
+            status="IDLE",
+            active_slot="medaittt-train-a",
+            next_slot="medaittt-train-a",
+            global_step=100,
+            last_loss=0.8,
+            remaining_gpu_hours=20.0,
+        ).to_dict(),
+    )
+
+    def failing_cli(cmd: list[str]) -> str:
+        raise RuntimeError(f"500 Server Error: {cmd}")
+
+    with pytest.raises(RuntimeError, match="500 Server Error"):
+        AutopilotOrchestrator(
+            state_path=warm_state_path,
+            kernels_dir=warm_kernels_dir,
+            kaggle_username="tester",
+            cli_runner=failing_cli,
+            dry_run=False,
+        ).step(remaining_gpu_hours=20.0)
+    warm_meta_a = json.loads((warm_kernels_dir / "medaittt-train-a" / "kernel-metadata.json").read_text(encoding="utf-8"))
+    assert warm_meta_a["kernel_sources"] == ["tester/medaittt-train-b"]

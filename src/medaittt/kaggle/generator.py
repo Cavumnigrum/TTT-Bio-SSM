@@ -30,6 +30,122 @@ _EVAL_REGIME_CHOICES: tuple[str, ...] = (
     "wearable_short",
     "chronic_daily",
 )
+_EVAL_REGIME_BY_DATASET_ID: dict[str, str] = {
+    "vitaldb": "intraop_fast",
+    "cinc2019": "icu_hourly",
+    "tolife_copd": "chronic_daily",
+    "wichers_csd": "chronic_daily",
+    "stanford_covid": "wearable_5min",
+    "perheart": "wearable_5min",
+    "my_seizure_gauge": "wearable_5min",
+    "big_ideas_glycemic": "wearable_short",
+}
+
+
+def _split_kaggle_slug_and_subpath(raw_spec: str) -> tuple[str, str | None]:
+    """Разделяет ``owner/dataset[/subpath]`` на валидный 2-сегментный slug и подпуть."""
+    cleaned = raw_spec.strip()
+    if not cleaned or "\\" in cleaned or ":" in cleaned:
+        raise ValueError(f"Некорректный slug датасета Kaggle: {raw_spec!r}")
+    rel = PurePosixPath(cleaned)
+    if rel.is_absolute() or ".." in rel.parts or len(rel.parts) < 2:
+        raise ValueError(f"Ожидался формат owner/dataset[/subpath], получено: {raw_spec!r}")
+    if any(not part or any(ch.isspace() for ch in part) for part in rel.parts):
+        raise ValueError(f"Пустой или пробельный сегмент в slug датасета: {raw_spec!r}")
+    base_slug = f"{rel.parts[0]}/{rel.parts[1]}"
+    subpath = "/".join(rel.parts[2:]) if len(rel.parts) > 2 else None
+    return base_slug, subpath
+
+
+def _kaggle_mount_candidates(raw_spec: str) -> list[str]:
+    """Возвращает старый и новый пути монтирования Kaggle для ``owner/dataset[/subpath]``."""
+    base_slug, subpath = _split_kaggle_slug_and_subpath(raw_spec)
+    owner, ds_name = base_slug.split("/", 1)
+    suffix = f"/{subpath}" if subpath else ""
+    return [f"/kaggle/input/{ds_name}{suffix}", f"/kaggle/input/datasets/{owner}/{ds_name}{suffix}"]
+
+
+def _read_manifest_dataset_id(shard_dir: Path) -> str:
+    """Читает ``dataset_id`` из ``manifest.json``, возвращая имя папки при отсутствии поля."""
+    try:
+        meta = json.loads((shard_dir / "manifest.json").read_text(encoding="utf-8"))
+        val = str(meta.get("dataset_id", "")).strip()
+        return val or shard_dir.name
+    except (OSError, json.JSONDecodeError, ValueError, TypeError):
+        return shard_dir.name
+
+
+def resolve_pretrain_shard_dirs(root_path: Path) -> list[Path]:
+    """Отбирает шарды для обучения/Этапа 3: исключает ``events.parquet`` и дубли ``dataset_id``.
+
+    Args:
+        root_path: Каталог одного шарда или мульти-шардового датасета Kaggle.
+
+    Returns:
+        Отсортированный список уникальных по ``dataset_id`` директорий шардов.
+    """
+    if (root_path / "manifest.json").is_file():
+        return [root_path]
+    if not root_path.exists():
+        return []
+    found = sorted(mf.parent for mf in root_path.rglob("manifest.json"))
+    if not found:
+        return []
+    pretrain_only = [d for d in found if not (d / "events.parquet").is_file()]
+    pool = pretrain_only if pretrain_only else found
+    best_by_id: dict[str, Path] = {}
+    for sdir in pool:
+        ds_id = _read_manifest_dataset_id(sdir)
+        rank = (
+            1 if (sdir / "waves.fp16.bin").is_file() else 0,
+            (sdir / "tokens.bin").stat().st_size if (sdir / "tokens.bin").is_file() else 0,
+            str(sdir),
+        )
+        prev = best_by_id.get(ds_id)
+        if prev is None:
+            best_by_id[ds_id] = sdir
+            continue
+        prev_rank = (
+            1 if (prev / "waves.fp16.bin").is_file() else 0,
+            (prev / "tokens.bin").stat().st_size if (prev / "tokens.bin").is_file() else 0,
+            str(prev),
+        )
+        if rank > prev_rank:
+            best_by_id[ds_id] = sdir
+    return sorted(best_by_id.values(), key=lambda p: p.name)
+
+
+def resolve_eval_shards_with_regimes(
+    root_path: Path,
+    default_regime: str = "intraop_fast",
+) -> list[tuple[Path, str]]:
+    """Находит оценочные шарды с ``events.parquet`` и подбирает им канонический пресет режима.
+
+    Args:
+        root_path: Каталог одного шарда или мульти-шардового датасета Kaggle.
+        default_regime: Пресет по умолчанию для одиночного шарда или неизвестного ``dataset_id``.
+
+    Returns:
+        Список пар ``(путь_к_шарду, имя_режима)``.
+    """
+    if (root_path / "manifest.json").is_file():
+        return [(root_path, default_regime)]
+    if not root_path.exists():
+        return []
+    found = sorted(mf.parent for mf in root_path.rglob("manifest.json"))
+    if not found:
+        return []
+    if len(found) == 1:
+        return [(found[0], default_regime)]
+    with_events = [d for d in found if (d / "events.parquet").is_file()]
+    if not with_events:
+        return []
+    non_synth = [d for d in with_events if not _read_manifest_dataset_id(d).startswith("synthetic")]
+    selected = non_synth if non_synth else with_events
+    return [
+        (d, _EVAL_REGIME_BY_DATASET_ID.get(_read_manifest_dataset_id(d), default_regime))
+        for d in sorted(selected, key=lambda p: p.name)
+    ]
 
 # Честная таблица лицензий Open Access датасетов для выходных шардов.
 SHARDING_JOB_SPECS: tuple[tuple[str, str, str], ...] = (
@@ -270,14 +386,17 @@ def _build_notebook_dict(code_cells: Sequence[str]) -> dict[str, Any]:
 
 
 def _install_wheel_cell(code_slug: str) -> str:
-    """Возвращает код ячейки установки ``medaittt-*.whl`` из примонтированного датасета."""
+    """Возвращает код ячейки установки ``medaittt-*.whl`` с поддержкой обоих путей монтирования."""
     return f"""import glob
+from pathlib import Path
 import subprocess
 import sys
 
 wheels = sorted(glob.glob('/kaggle/input/{code_slug}/medaittt-*.whl'))
 if not wheels:
-    raise FileNotFoundError('Не найден wheel-пакет medaittt в /kaggle/input/{code_slug}/')
+    wheels = sorted(str(p) for p in Path('/kaggle/input').rglob('medaittt-*.whl'))
+if not wheels:
+    raise FileNotFoundError('Не найден wheel-пакет medaittt в /kaggle/input/{code_slug}/ или /kaggle/input/datasets/')
 subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--no-deps', wheels[-1]])
 print('Installed:', wheels[-1])"""
 
@@ -384,7 +503,7 @@ def _train_worker_cell(
     """Возвращает код ячейки GPU-воркера с ``DEFAULT_MAX_HOURS`` и поддержкой Этапа 1 → 2."""
     _validate_train_stage_and_steps(train_stage, train_steps)
     cleaned_slugs = _clean_slug_list(shard_dataset_slugs)
-    shard_paths = [f"/kaggle/input/{slug.split('/')[-1]}" for slug in cleaned_slugs]
+    mount_groups = [_kaggle_mount_candidates(slug) for slug in cleaned_slugs]
     resume_block = (
         "# Стартовый слот не переносит старый чекпоинт из другого ядра.\n"
         "resume_src = None\n"
@@ -443,14 +562,38 @@ if resume_src is not None:
     print('Resumed from:', resume_src)
 
 effective_hours = DEFAULT_MAX_HOURS
+def _resolve_pretrain_dirs(mount_candidates):
+    for raw_root in mount_candidates:
+        root_path = Path(raw_root)
+        if not root_path.exists():
+            continue
+        if (root_path / 'manifest.json').is_file():
+            return [root_path]
+        found = sorted(mf.parent for mf in root_path.rglob('manifest.json'))
+        if not found:
+            continue
+        # Исключаем оценочные шарды с events.parquet и дубликаты одного dataset_id.
+        pretrain_only = [d for d in found if not (d / 'events.parquet').is_file()]
+        pool = pretrain_only if pretrain_only else found
+        best_by_id = {{}}
+        for sdir in pool:
+            try:
+                ds_id = str(json.loads((sdir / 'manifest.json').read_text(encoding='utf-8')).get('dataset_id', '')).strip() or sdir.name
+            except Exception:
+                ds_id = sdir.name
+            rank = (1 if (sdir / 'waves.fp16.bin').is_file() else 0, (sdir / 'tokens.bin').stat().st_size if (sdir / 'tokens.bin').is_file() else 0, str(sdir))
+            prev = best_by_id.get(ds_id)
+            if prev is None:
+                best_by_id[ds_id] = (rank, sdir)
+            elif rank > prev[0]:
+                best_by_id[ds_id] = (rank, sdir)
+        return [item[1] for item in sorted(best_by_id.values(), key=lambda pair: pair[1].name)]
+    return []
+
 shard_args = []
-for raw_root in {shard_paths!r}:
-    root_path = Path(raw_root)
-    if (root_path / 'manifest.json').exists():
-        shard_args.extend(['--shard-dir', str(root_path)])
-    elif root_path.exists():
-        for mf in sorted(root_path.rglob('manifest.json')):
-            shard_args.extend(['--shard-dir', str(mf.parent)])
+for group in {mount_groups!r}:
+    for sdir in _resolve_pretrain_dirs(group):
+        shard_args.extend(['--shard-dir', str(sdir)])
 if not shard_args:
     raise FileNotFoundError('Не найдены примонтированные шарды ShardFormat v1 в /kaggle/input/')
 
@@ -585,19 +728,19 @@ def _eval_worker_cell(
         if not resolved_stage3_slug:
             raise ValueError("Параметр stage3_shard_slug не должен быть пустым.")
 
-    stage3_root = f"/kaggle/input/{resolved_stage3_slug.split('/')[-1]}"
+    stage3_candidates = _kaggle_mount_candidates(resolved_stage3_slug)
     if cleaned_eval_slug is not None:
-        eval_root = f"/kaggle/input/{cleaned_eval_slug.split('/')[-1]}"
+        eval_candidates_paths = _kaggle_mount_candidates(cleaned_eval_slug)
     else:
-        eval_candidates = [
+        eval_slug_list = [
             slug
             for slug in cleaned_slugs
             if slug != resolved_stage3_slug and slug != cleaned_train_slug
         ]
-        if len(eval_candidates) == 0:
-            eval_root = stage3_root
-        elif len(eval_candidates) == 1:
-            eval_root = f"/kaggle/input/{eval_candidates[0].split('/')[-1]}"
+        if len(eval_slug_list) == 0:
+            eval_candidates_paths = stage3_candidates
+        elif len(eval_slug_list) == 1:
+            eval_candidates_paths = _kaggle_mount_candidates(eval_slug_list[0])
         else:
             raise ValueError(
                 "Найдено несколько кандидатов eval-шарда; укажите eval_shard_slug явно."
@@ -606,34 +749,84 @@ def _eval_worker_cell(
     train_block = ""
     train_args_block = ""
     if cleaned_train_slug is not None:
-        train_root = f"/kaggle/input/{cleaned_train_slug.split('/')[-1]}"
+        train_candidates_paths = _kaggle_mount_candidates(cleaned_train_slug)
         resolved_events_rel = "events.parquet" if cleaned_events_rel is None else cleaned_events_rel
         train_block = (
-            f"train_shard_dir = _resolve_single_shard(Path({train_root!r}), 'train_ood')\n"
+            f"train_shard_dir = _resolve_single_shard({train_candidates_paths!r}, 'train_ood')\n"
             f"train_events_path = train_shard_dir / {resolved_events_rel!r}\n"
             f"if not train_events_path.is_file():\n"
             f"    raise FileNotFoundError(f'Не найден файл событий train OOD: {{train_events_path}}')\n"
         )
         train_args_block = (
-            "eval_cmd.extend(['--train-shard-dir', str(train_shard_dir), "
+            "    eval_cmd.extend(['--train-shard-dir', str(train_shard_dir), "
             "'--train-events', str(train_events_path)])\n"
         )
 
     return f"""import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-def _resolve_single_shard(root_path: Path, label: str) -> Path:
-    if (root_path / 'manifest.json').exists():
-        return root_path
-    if root_path.exists():
-        found = sorted(root_path.rglob('manifest.json'))
-        if len(found) == 1:
-            return found[0].parent
-        if len(found) > 1:
-            raise RuntimeError(f'В {{root_path}} найдено несколько шардов ({{label}}): {{[str(p.parent) for p in found]}}')
-    raise FileNotFoundError(f'Не найден шард ({{label}}) в {{root_path}}')
+_REGIME_BY_DS = {_EVAL_REGIME_BY_DATASET_ID!r}
+
+def _read_ds_id(shard_dir: Path) -> str:
+    try:
+        return str(json.loads((shard_dir / 'manifest.json').read_text(encoding='utf-8')).get('dataset_id', '')).strip() or shard_dir.name
+    except Exception:
+        return shard_dir.name
+
+def _resolve_single_shard(mount_candidates, label: str) -> Path:
+    for raw_root in mount_candidates:
+        root_path = Path(raw_root)
+        if (root_path / 'manifest.json').is_file():
+            return root_path
+        if root_path.exists():
+            found = sorted(mf.parent for mf in root_path.rglob('manifest.json'))
+            if len(found) == 1:
+                return found[0]
+            if len(found) > 1:
+                raise RuntimeError(f'В {{root_path}} найдено несколько шардов ({{label}}): {{[str(p) for p in found]}}')
+    raise FileNotFoundError(f'Не найден шард ({{label}}) в {{mount_candidates}}')
+
+def _resolve_stage3_shards(mount_candidates):
+    for raw_root in mount_candidates:
+        root_path = Path(raw_root)
+        if (root_path / 'manifest.json').is_file():
+            return [root_path]
+        if root_path.exists():
+            found = sorted(mf.parent for mf in root_path.rglob('manifest.json'))
+            if not found:
+                continue
+            pretrain_only = [d for d in found if not (d / 'events.parquet').is_file()]
+            pool = pretrain_only if pretrain_only else found
+            best = {{}}
+            for d in pool:
+                ds_id = _read_ds_id(d)
+                rk = (1 if (d / 'waves.fp16.bin').is_file() else 0, (d / 'tokens.bin').stat().st_size if (d / 'tokens.bin').is_file() else 0, str(d))
+                if ds_id not in best or rk > best[ds_id][0]:
+                    best[ds_id] = (rk, d)
+            return [v[1] for v in sorted(best.values(), key=lambda p: p[1].name)]
+    raise FileNotFoundError(f'Не найдены шарды калибровки Этапа 3 в {{mount_candidates}}')
+
+def _resolve_eval_targets(mount_candidates, default_regime: str):
+    for raw_root in mount_candidates:
+        root_path = Path(raw_root)
+        if (root_path / 'manifest.json').is_file():
+            return [(root_path, default_regime, False)]
+        if root_path.exists():
+            found = sorted(mf.parent for mf in root_path.rglob('manifest.json'))
+            if not found:
+                continue
+            if len(found) == 1:
+                return [(found[0], default_regime, False)]
+            with_events = [d for d in found if (d / 'events.parquet').is_file()]
+            non_synth = [d for d in with_events if not _read_ds_id(d).startswith('synthetic')]
+            chosen = non_synth if non_synth else with_events
+            if not chosen:
+                raise FileNotFoundError(f'В {{root_path}} нет шардов с events.parquet для eval-benchmark.')
+            return [(d, _REGIME_BY_DS.get(_read_ds_id(d), default_regime), True) for d in sorted(chosen, key=lambda p: p.name)]
+    raise FileNotFoundError(f'Не найдены шарды оценки в {{mount_candidates}}')
 
 # Приоритет отдаём более позднему этапу (Этап 2 > Этап 1), затем большему global_step.
 candidates = []
@@ -647,34 +840,48 @@ if not candidates:
 candidates.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
 ckpt_path = candidates[0][2]
 
-# Калибровка Этапа 3 привязана строго к stage3_shard_slug без перебора случайных папок.
-stage3_shard_dir = _resolve_single_shard(Path({stage3_root!r}), 'stage3')
-eval_shard_dir = _resolve_single_shard(Path({eval_root!r}), 'eval')
+stage3_dirs = _resolve_stage3_shards({stage3_candidates!r})
+eval_targets = _resolve_eval_targets({eval_candidates_paths!r}, {eval_regime!r})
 {train_block}
 out_dir = Path('/kaggle/working/eval_results')
 out_dir.mkdir(parents=True, exist_ok=True)
 stage3_path = out_dir / 'stage3_artifacts.pt'
 
-subprocess.check_call([
-    sys.executable, '-m', 'medaittt.cli', 'calibrate-stage3',
-    '--shard-dir', str(stage3_shard_dir),
+stage3_cmd = [sys.executable, '-m', 'medaittt.cli', 'calibrate-stage3']
+for sdir in stage3_dirs:
+    stage3_cmd.extend(['--shard-dir', str(sdir)])
+stage3_cmd.extend([
     '--checkpoint', str(ckpt_path),
     '--out', str(stage3_path),
     '--preset', 'base_12m',
     '--n-segments', {str(stage3_n_segments)!r},
     '--seq-len', {str(stage3_seq_len)!r},
 ])
-eval_cmd = [
-    sys.executable, '-m', 'medaittt.cli', 'eval-benchmark',
-    '--shard-dir', str(eval_shard_dir),
-    '--checkpoint', str(ckpt_path),
-    '--stage3', str(stage3_path),
-    '--out-dir', str(out_dir),
-    '--preset', 'base_12m',
-    '--regime', {eval_regime!r},
-    '--clinical-rule', 'auto',
-]
-{train_args_block}subprocess.check_call(eval_cmd)"""
+subprocess.check_call(stage3_cmd)
+
+copied_root_report = False
+for eval_shard_dir, eff_regime, is_multi in eval_targets:
+    target_out = out_dir / eval_shard_dir.name if is_multi else out_dir
+    target_out.mkdir(parents=True, exist_ok=True)
+    eval_cmd = [
+        sys.executable, '-m', 'medaittt.cli', 'eval-benchmark',
+        '--shard-dir', str(eval_shard_dir),
+        '--checkpoint', str(ckpt_path),
+        '--stage3', str(stage3_path),
+        '--out-dir', str(target_out),
+        '--preset', 'base_12m',
+        '--regime', {eval_regime!r},
+        '--clinical-rule', 'auto',
+    ]
+    if is_multi:
+        eval_cmd[eval_cmd.index('--regime') + 1] = eff_regime
+{train_args_block}    subprocess.check_call(eval_cmd)
+    if is_multi and not copied_root_report:
+        for fname in ('benchmark_report.json', 'benchmark_report.md'):
+            src = target_out / fname
+            if src.is_file():
+                shutil.copy2(src, out_dir / fname)
+        copied_root_report = True"""
 
 
 class KagglePackageGenerator:
@@ -884,11 +1091,18 @@ class KagglePackageGenerator:
         if eval_shard_slug is not None and not eval_shard_slug.strip():
             raise ValueError("Параметр eval_shard_slug не должен быть пустым.")
         root = Path(out_dir)
-        datasets = [self.code_dataset_slug, *cleaned_slugs]
+        # В dataset_sources Kaggle допускает строго 2-сегментный slug owner/dataset без подпутей.
+        base_dataset_slugs = [_split_kaggle_slug_and_subpath(slug)[0] for slug in cleaned_slugs]
+        datasets: list[str] = []
+        for ds_slug in (self.code_dataset_slug, *base_dataset_slugs):
+            if ds_slug not in datasets:
+                datasets.append(ds_slug)
         eval_datasets = list(datasets)
         for extra_slug in (stage3_shard_slug, eval_shard_slug, train_shard_slug):
-            if extra_slug is not None and extra_slug.strip() and extra_slug.strip() not in eval_datasets:
-                eval_datasets.append(extra_slug.strip())
+            if extra_slug is not None and extra_slug.strip():
+                extra_base = _split_kaggle_slug_and_subpath(extra_slug)[0]
+                if extra_base not in eval_datasets:
+                    eval_datasets.append(extra_base)
         install_cell = _install_wheel_cell(_CODE_DATASET_SLUG)
 
         init_dir = self._write_gpu_kernel(

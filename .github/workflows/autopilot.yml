@@ -90,7 +90,6 @@ jobs:
       VAR_EVAL_REGIME: ${{ vars.MEDAITTT_EVAL_REGIME }}
       VAR_TRAIN_STAGE: ${{ vars.MEDAITTT_TRAIN_STAGE }}
       VAR_TRAIN_STEPS: ${{ vars.MEDAITTT_TRAIN_STEPS }}
-      KAGGLE_PKG_DIR: ${{ runner.temp }}/kaggle-pkg
     steps:
       - name: Checkout repository code
         uses: actions/checkout@v4
@@ -144,9 +143,14 @@ jobs:
           python -m pip install --no-cache-dir -e code --no-deps
 
       - name: Prepare Kaggle package and optional wheel deploy
+        env:
+          KAGGLE_PKG_DIR: ${{ runner.temp }}/kaggle-pkg
         shell: bash
         run: |
           set -euo pipefail
+          case "${KAGGLE_KEY:-}" in
+            KGAT_*) export KAGGLE_API_TOKEN="${KAGGLE_KEY}" ;;
+          esac
           ACTION="${INPUT_ACTION:-step}"
           EFFECTIVE_EXECUTE="false"
           if [ "${VAR_AUTOPILOT_EXECUTE}" = "true" ] || [ "${INPUT_EXECUTE}" = "true" ]; then
@@ -200,7 +204,7 @@ jobs:
             EXTRA_ARGS+=(--train-steps "${EFFECTIVE_TRAIN_STEPS}")
           fi
 
-          if [ "${ACTION}" = "deploy-code" ]; then
+          build_and_publish_wheel() {
             python -m build --wheel --outdir code/dist code
             WHEEL_PATH="$(ls code/dist/medaittt-*.whl | head -n 1)"
             if [ -z "${WHEEL_PATH}" ]; then
@@ -215,9 +219,17 @@ jobs:
               "${EXTRA_ARGS[@]}"
             if [ "${EFFECTIVE_EXECUTE}" = "true" ]; then
               kaggle datasets version -p "${KAGGLE_PKG_DIR}/code-dataset" -m "Automated wheel deploy" || kaggle datasets create -p "${KAGGLE_PKG_DIR}/code-dataset"
+              EFFECTIVE_USERNAME="${EFFECTIVE_USERNAME}" WHEEL_PATH="${WHEEL_PATH}" python -c "import os; from pathlib import Path; from medaittt.kaggle.autopilot import _default_cli_runner; from medaittt.kaggle.generator import wait_for_dataset_file_size; whl = Path(os.environ['WHEEL_PATH']); wait_for_dataset_file_size(_default_cli_runner, os.environ['EFFECTIVE_USERNAME'] + '/medaittt-code', whl.name, whl.stat().st_size)"
             else
               echo "dry_run: пропуск kaggle datasets version/create"
             fi
+          }
+
+          if [ "${ACTION}" = "deploy-code" ]; then
+            build_and_publish_wheel
+          elif [ "${EFFECTIVE_EXECUTE}" = "true" ] && ! kaggle datasets files "${EFFECTIVE_USERNAME}/medaittt-code" >/dev/null 2>&1; then
+            echo "Первичный авто-деплой wheel-пакета ${EFFECTIVE_USERNAME}/medaittt-code..."
+            build_and_publish_wheel
           else
             # На каждом часовом тике пересобираем stdlib-ноутбуки в runner.temp без сборки wheel.
             medaittt kaggle-make \
@@ -229,9 +241,14 @@ jobs:
 
       - name: Run autopilot step
         id: run_step
+        env:
+          KAGGLE_PKG_DIR: ${{ runner.temp }}/kaggle-pkg
         shell: bash
         run: |
           set -euo pipefail
+          case "${KAGGLE_KEY:-}" in
+            KGAT_*) export KAGGLE_API_TOKEN="${KAGGLE_KEY}" ;;
+          esac
           ACTION="${INPUT_ACTION:-step}"
           EXECUTE_ARGS=()
           EFFECTIVE_EXECUTE="false"

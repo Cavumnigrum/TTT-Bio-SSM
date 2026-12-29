@@ -32,15 +32,24 @@ def _utc_now_iso() -> str:
 
 
 def _default_cli_runner(cmd: list[str]) -> str:
-    """Выполняет команду Kaggle CLI через subprocess и возвращает stdout."""
-    proc = subprocess.run(
-        cmd,
-        check=True,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+    """Выполняет команду Kaggle CLI через subprocess, сохраняя stdout/stderr в тексте ошибки."""
+    try:
+        proc = subprocess.run(
+            cmd,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except subprocess.CalledProcessError as exc:
+        out = (exc.stdout or "").strip()
+        err = (exc.stderr or "").strip()
+        details = "\n".join(part for part in (out, err) if part)
+        raise RuntimeError(
+            f"Команда Kaggle CLI завершилась с кодом {exc.returncode}: {' '.join(cmd)}"
+            + (f"\n{details}" if details else "")
+        ) from exc
     return proc.stdout
 
 
@@ -371,8 +380,10 @@ class AutopilotOrchestrator:
         slot: str,
         hours: float,
         planned_commands: list[list[str]],
+        *,
+        is_cold_start: bool = False,
     ) -> None:
-        """Обновляет ``DEFAULT_MAX_HOURS`` в ``.ipynb`` слота, пишет план и пушит на Kaggle."""
+        """Обновляет ``DEFAULT_MAX_HOURS`` в ``.ipynb`` и пушит; на холодном старте снимает missing source."""
         slot_dir = self.kernels_dir / slot
         push_cmd = ["kaggle", "kernels", "push", "-p", str(slot_dir)]
         planned_commands.append(push_cmd)
@@ -387,12 +398,24 @@ class AutopilotOrchestrator:
             },
         )
         if not self.dry_run:
-            if not (slot_dir / "kernel-metadata.json").is_file():
+            meta_path = slot_dir / "kernel-metadata.json"
+            if not meta_path.is_file():
                 raise FileNotFoundError(
                     f"Не найден kernel-metadata.json для слота {slot}: {slot_dir}"
                 )
             update_kernel_max_hours(slot_dir, hours)
-            self.cli_runner(push_cmd)
+            try:
+                self.cli_runner(push_cmd)
+            except (subprocess.CalledProcessError, RuntimeError):
+                if not is_cold_start:
+                    raise
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if not meta.get("kernel_sources"):
+                    raise
+                # На самой первой сессии зеркальный слот ещё не создан на Kaggle.
+                meta["kernel_sources"] = []
+                write_json_utf8_no_bom(meta_path, meta)
+                self.cli_runner(push_cmd)
 
     def _transition_to_stage(self, state: AutopilotState, target_stage: int) -> None:
         """Переключает состояние автопилота на новый этап обучения со сбросом отпечатка."""
@@ -455,7 +478,8 @@ class AutopilotOrchestrator:
         """Делает однократный ретрай транзиентного сбоя, затем ставит цикл на паузу."""
         if state.retry_count < 1:
             hours = state.last_session_hours or self.quota_policy.target_session_hours
-            self._push_slot(state.active_slot, hours, planned_commands)
+            is_cold = state.global_step == 0 and state.last_loss is None
+            self._push_slot(state.active_slot, hours, planned_commands, is_cold_start=is_cold)
             if self.dry_run:
                 state.last_decision = f"dry_run_retry:{state.active_slot}:{hours:.4f}"
                 self._record_event(state, "dry_run_retry", detail)
@@ -513,7 +537,8 @@ class AutopilotOrchestrator:
                 message=f"Ожидание сброса недельной GPU-квоты (остаток {state.remaining_gpu_hours:.2f} ч).",
             )
 
-        self._push_slot(slot, hours, planned_commands)
+        is_cold = state.global_step == 0 and state.last_loss is None
+        self._push_slot(slot, hours, planned_commands, is_cold_start=is_cold)
         if self.dry_run:
             # В dry_run не переключаем active_slot/next_slot и не переводим цикл в RUNNING.
             state.last_decision = f"dry_run_push:{slot}:{hours:.4f}"
