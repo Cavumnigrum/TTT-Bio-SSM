@@ -18,7 +18,17 @@
       "ts_utc": "2026-12-29T20:10:41.865219+00:00",
       "event": "push_slot",
       "detail": "slot=medaittt-train-a, hours=10.75"
+    },
+    {
+      "ts_utc": "2026-12-29T22:13:37.428361+00:00",
+      "event": "manual_continue",
+      "detail": "Продолжение со слота medaittt-train-a."
+    },
+    {
+      "ts_utc": "2026-12-29T22:13:39.197376+00:00",
+      "event": "push_slot",
+      "detail": "slot=medaittt-train-a, hours=10.75"
     }
   ],
-  "updated_at_utc": "2026-12-29T20:10:41.865236+00:00"
+  "updated_at_utc": "2026-12-29T22:13:39.197391+00:00"
 }
