@@ -56,9 +56,10 @@ def _wrap_ssl_error(url: str, exc: BaseException) -> RuntimeError | None:
     if "expired" in msg or "not yet valid" in msg or "certificate verify failed" in msg:
         return RuntimeError(
             f"Ошибка проверки SSL-сертификата для {url}: {ssl_err}. "
-            "Проверьте системные часы Windows (Параметры -> Время и язык -> Синхронизировать сейчас): "
-            "сдвиг даты ломает проверку 90-дневных сертификатов physionet.org и github.com. "
-            "Альтернатива — запустить облачный CPU-ноутбук шардинга на Kaggle. "
+            "Возможные причины: сдвиг системных часов Windows, локальный прокси "
+            "либо истёкший сертификат на стороне сервера (physionet.org и т.п.). "
+            "Проверьте дату/время (Параметры -> Время и язык -> Синхронизировать сейчас) "
+            "либо запустите облачный CPU-ноутбук шардинга на Kaggle. "
             f"Без смены часов доступны: {_CLOCK_SAFE_DATASETS}."
         )
     return RuntimeError(f"Ошибка SSL при обращении к {url}: {ssl_err}")
@@ -217,23 +218,54 @@ def _stream_response_to_part(
     return bytes_read
 
 
+def _probe_remote_total_bytes(
+    url: str,
+    timeout_sec: float,
+    opener: Callable[..., Any] | None,
+) -> int | None:
+    """Уточняет полный размер объекта через минимальный зонд ``Range: bytes=0-0``."""
+    try:
+        with _open_https(url, timeout_sec, headers={"Range": "bytes=0-0"}, opener=opener) as resp:
+            status = int(getattr(resp, "status", 200))
+            headers = getattr(resp, "headers", None)
+            _ = resp.read(1)
+            total = _parse_content_range_total(_header_get(headers, "Content-Range"))
+            if total is not None:
+                return total
+            if status == 200:
+                raw_len = _header_get(headers, "Content-Length")
+                if raw_len is not None:
+                    try:
+                        parsed = int(raw_len.strip())
+                        return parsed if parsed >= 0 else None
+                    except ValueError:
+                        return None
+    except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
+        return None
+    return None
+
+
 def _handle_range_416(
     exc: urllib.error.HTTPError,
     part_path: Path,
     target: Path,
     url: str,
     offset: int,
+    timeout_sec: float,
+    opener: Callable[..., Any] | None,
 ) -> str:
-    """Обрабатывает HTTP 416: возвращает ``done``, ``restart`` или выбрасывает ошибку."""
+    """Обрабатывает HTTP 416 (включая Zenodo без ``Content-Range``): ``done`` или ``restart``."""
     total_bytes = _parse_content_range_total(_header_get(exc.headers, "Content-Range"))
-    if offset > 0 and total_bytes is not None:
-        if total_bytes == offset and part_path.is_file():
+    if total_bytes is None and offset > 0:
+        # nginx Zenodo возвращает 416 без Content-Range; зондируем размер через bytes=0-0.
+        total_bytes = _probe_remote_total_bytes(url, timeout_sec, opener)
+    if offset > 0:
+        if total_bytes is not None and total_bytes == offset and part_path.is_file():
             os.replace(part_path, target)
             _write_complete_marker(target, url, total_bytes)
             return "done"
-        if offset > total_bytes:
-            part_path.unlink(missing_ok=True)
-            return "restart"
+        part_path.unlink(missing_ok=True)
+        return "restart"
     raise RuntimeError(f"HTTP 416 при скачивании {url}: {exc.reason}") from exc
 
 
@@ -330,7 +362,7 @@ def download_https_file(
             if wrapped is not None:
                 raise wrapped from exc
             if exc.code == 416:
-                action = _handle_range_416(exc, part_path, target, url, offset)
+                action = _handle_range_416(exc, part_path, target, url, offset, timeout_sec, opener)
                 if action == "done":
                     return target
                 stall_attempts = 0

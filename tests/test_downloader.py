@@ -397,3 +397,89 @@ def test_wildppg_2d_windows_use_8sec_step(tmp_path: Path) -> None:
         assert math.isclose(float(batch.t_sec[-1]), 64.0, abs_tol=1e-6)
         assert math.isclose(float(batch.x_num[0, 0]), 68.0, abs_tol=1e-4)
         assert math.isclose(float(batch.x_num[0, 1]), 0.5, abs_tol=1e-4)
+
+
+def test_http_416_without_content_range_probes_total_and_2d_inf_no_warning(tmp_path: Path) -> None:
+    """HTTP 416 без ``Content-Range`` разрешается зондом ``bytes=0-0``, а ``±inf`` не даёт warning."""
+    import email.message
+    import warnings
+    from medaittt.shards.download.converters import _bin_mean_1d
+
+    full_data = bytes((i * 19) % 256 for i in range(10_000))
+
+    # 1. Уже полный файл без .complete.json -> 416 без Content-Range -> зонд bytes=0-0 -> done без перекачивания.
+    exact_dst = tmp_path / "zenodo_exact.zip"
+    exact_dst.write_bytes(full_data)
+    exact_ranges: list[str | None] = []
+
+    def _exact_opener(req: object, timeout: float = 60.0) -> _FakeHttpResponse:
+        _ = timeout
+        rng_hdr = req.headers.get("Range") if hasattr(req, "headers") else None  # type: ignore[union-attr]
+        exact_ranges.append(rng_hdr)
+        if rng_hdr == "bytes=10000-":
+            raise urllib.error.HTTPError(
+                "https://zenodo.org/api/records/1/files/index.zip/content",
+                416,
+                "REQUESTED_RANGE_NOT_SATISFIABLE",
+                email.message.Message(),
+                None,
+            )
+        assert rng_hdr == "bytes=0-0"
+        return _FakeHttpResponse(206, {"Content-Range": "bytes 0-0/10000", "Content-Length": "1"}, full_data[:1])
+
+    download_https_file(
+        "https://zenodo.org/api/records/1/files/index.zip/content",
+        exact_dst,
+        show_progress=False,
+        opener=_exact_opener,
+    )
+    assert exact_ranges == ["bytes=10000-", "bytes=0-0"]
+    assert exact_dst.read_bytes() == full_data
+    assert exact_dst.with_name("zenodo_exact.zip.complete.json").is_file()
+
+    # 2. Мусорный файл длиннее удалённого -> 416 без Content-Range -> зонд -> сброс и чистая загрузка.
+    bad_dst = tmp_path / "zenodo_oversized.zip"
+    bad_dst.write_bytes(b"X" * 12_000)
+    bad_ranges: list[str | None] = []
+
+    def _oversized_opener(req: object, timeout: float = 60.0) -> _FakeHttpResponse:
+        _ = timeout
+        rng_hdr = req.headers.get("Range") if hasattr(req, "headers") else None  # type: ignore[union-attr]
+        bad_ranges.append(rng_hdr)
+        if rng_hdr == "bytes=12000-":
+            raise urllib.error.HTTPError(
+                "https://zenodo.org/api/records/1/files/index.zip/content",
+                416,
+                "REQUESTED_RANGE_NOT_SATISFIABLE",
+                email.message.Message(),
+                None,
+            )
+        if rng_hdr == "bytes=0-0":
+            return _FakeHttpResponse(206, {"Content-Range": "bytes 0-0/10000", "Content-Length": "1"}, full_data[:1])
+        assert rng_hdr is None
+        return _FakeHttpResponse(200, {"Content-Length": "10000"}, full_data)
+
+    download_https_file(
+        "https://zenodo.org/api/records/1/files/index.zip/content",
+        bad_dst,
+        show_progress=False,
+        opener=_oversized_opener,
+    )
+    assert bad_ranges == ["bytes=12000-", "bytes=0-0", None]
+    assert bad_dst.read_bytes() == full_data
+    assert bad_dst.with_name("zenodo_oversized.zip.complete.json").is_file()
+
+    # 3. Усреднение 2D-окон с +inf и -inf не выбрасывает RuntimeWarning.
+    arr_2d = np.array(
+        [
+            [2.0, np.inf, -np.inf, 6.0],
+            [np.inf, -np.inf, np.nan, np.inf],
+        ],
+        dtype=np.float64,
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        binned = _bin_mean_1d(arr_2d, 2)
+    assert len(caught) == 0, f"Неожиданные предупреждения NumPy: {caught}"
+    assert math.isclose(float(binned[0]), 4.0, abs_tol=1e-6)
+    assert np.isnan(binned[1])

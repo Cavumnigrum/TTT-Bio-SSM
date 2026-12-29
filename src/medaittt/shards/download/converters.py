@@ -104,7 +104,16 @@ def _bin_mean_1d(arr: np.ndarray, n_bins: int) -> np.ndarray:
         elif flat.shape[0] == 1:
             flat = flat[0, :]
         else:
-            flat = np.mean(flat, axis=1)
+            # Игнорируем NaN и ±Inf до редукции, чтобы избежать RuntimeWarning на окнах WildPPG.
+            finite_2d = np.isfinite(flat)
+            counts = finite_2d.sum(axis=1)
+            sums = np.where(finite_2d, flat, 0.0).sum(axis=1)
+            flat = np.divide(
+                sums,
+                counts,
+                out=np.full(flat.shape[0], np.nan, dtype=np.float64),
+                where=counts > 0,
+            )
     else:
         flat = flat.reshape(-1)
     edges = np.linspace(0, flat.shape[0], n_bins + 1, dtype=np.int64)
