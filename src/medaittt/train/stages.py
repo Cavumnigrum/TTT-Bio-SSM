@@ -1341,6 +1341,10 @@ class TimeBudgetSessionRunner:
             raise ValueError(f"Параметр world_size должен быть int >= 1, получено: {world_size!r}")
         if isinstance(rank, bool) or not isinstance(rank, int) or not 0 <= rank < world_size:
             raise ValueError(f"Параметр rank должен лежать в [0, {world_size}), получено: {rank!r}")
+        if config.batch_size % world_size != 0:
+            raise ValueError(
+                f"batch_size ({config.batch_size}) должен нацело делиться на world_size ({world_size})."
+            )
 
         self.model = model
         self.sampler = sampler
@@ -1468,6 +1472,9 @@ class TimeBudgetSessionRunner:
         self.global_step = int(ckpt["global_step"])
         self.last_loss = None if ckpt.get("last_loss") is None else float(ckpt["last_loss"])
         _restore_rng_states(ckpt["rng_states"])
+        if self.is_distributed and self.rank > 0:
+            # Сдвигаем RNG на ненулевых рангах для независимых масок modality_dropout после резюма.
+            torch.manual_seed(int(self.config.run_seed) + int(self.global_step) * 9973 + int(self.rank) * 100003)
         if self.is_main_process:
             self._truncate_metrics_before(self.global_step)
         self._barrier()

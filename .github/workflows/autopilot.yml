@@ -220,6 +220,10 @@ jobs:
               --wheel "${WHEEL_PATH}" \
               ${SHARD_ARGS[@]+"${SHARD_ARGS[@]}"} \
               ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+            # Уникальный маркер коммита исключает ложное совпадение со старым закэшированным wheel в Kaggle.
+            STAMP_NAME="build-${GITHUB_SHA:0:12}.txt"
+            STAMP_PATH="${KAGGLE_PKG_DIR}/code-dataset/${STAMP_NAME}"
+            printf '%s\n' "${GITHUB_SHA}" > "${STAMP_PATH}"
             if [ "${EFFECTIVE_EXECUTE}" = "true" ]; then
               if kaggle datasets files "${EFFECTIVE_USERNAME}/medaittt-code" >/dev/null 2>&1; then
                 kaggle datasets version -p "${KAGGLE_PKG_DIR}/code-dataset" -m "Automated wheel deploy (${GITHUB_SHA:0:7})"
@@ -233,7 +237,7 @@ jobs:
                 fi
                 sleep 5
               done
-              EFFECTIVE_USERNAME="${EFFECTIVE_USERNAME}" WHEEL_PATH="${WHEEL_PATH}" python -c "import os; from pathlib import Path; from medaittt.kaggle.autopilot import _default_cli_runner; from medaittt.kaggle.generator import wait_for_dataset_file_size; whl = Path(os.environ['WHEEL_PATH']); wait_for_dataset_file_size(_default_cli_runner, os.environ['EFFECTIVE_USERNAME'] + '/medaittt-code', whl.name, whl.stat().st_size, max_attempts=36, poll_sec=5.0)"
+              EFFECTIVE_USERNAME="${EFFECTIVE_USERNAME}" WHEEL_PATH="${WHEEL_PATH}" STAMP_PATH="${STAMP_PATH}" python -c "import os; from pathlib import Path; from medaittt.kaggle.autopilot import _default_cli_runner; from medaittt.kaggle.generator import wait_for_dataset_file_size; slug = os.environ['EFFECTIVE_USERNAME'] + '/medaittt-code'; whl = Path(os.environ['WHEEL_PATH']); stamp = Path(os.environ['STAMP_PATH']); wait_for_dataset_file_size(_default_cli_runner, slug, stamp.name, stamp.stat().st_size, max_attempts=36, poll_sec=5.0); wait_for_dataset_file_size(_default_cli_runner, slug, whl.name, whl.stat().st_size, max_attempts=12, poll_sec=5.0)"
               mkdir -p state
               printf '%s\n' "${GITHUB_SHA}" > state/deployed_wheel_sha.txt
             else

@@ -146,6 +146,9 @@ def _ddp_worker(
         torch.manual_seed(session_cfg.run_seed)
         cfg = _build_model_config(str(payload["preset"]))
         model = MedAITTTModel(cfg)
+        if rank > 0:
+            # После общей инициализации весов разводим RNG для независимого modality_dropout по рангам.
+            torch.manual_seed(int(session_cfg.run_seed) + rank * 100003)
 
         init_from = payload["init_from"]
         if init_from is not None:
