@@ -124,9 +124,12 @@ jobs:
             echo "Не удалось проверить наличие ветки autopilot-state (exit=${LS_EXIT}) — прерываем." >&2
             exit 1
           fi
+          # actions/checkout@v4 оставляет полуинициализированный state/.git при отсутствии ветки.
+          rm -rf state
           mkdir -p state
           cd state
           git init -b autopilot-state
+          git checkout -B autopilot-state
           git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
 
       - name: Setup Python 3.12
@@ -139,7 +142,7 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install --upgrade pip
-          python -m pip install --no-cache-dir kaggle six build
+          python -m pip install --no-cache-dir kaggle six build setuptools wheel
           python -m pip install --no-cache-dir -e code --no-deps
 
       - name: Prepare Kaggle package and optional wheel deploy
@@ -205,7 +208,7 @@ jobs:
           fi
 
           build_and_publish_wheel() {
-            python -m build --wheel --outdir code/dist code
+            python -m build --wheel --no-isolation --outdir code/dist code
             WHEEL_PATH="$(ls code/dist/medaittt-*.whl | head -n 1)"
             if [ -z "${WHEEL_PATH}" ]; then
               echo "Не найден собранный wheel-файл medaittt-*.whl в code/dist." >&2
@@ -215,11 +218,15 @@ jobs:
               --username "${EFFECTIVE_USERNAME}" \
               --out-dir "${KAGGLE_PKG_DIR}" \
               --wheel "${WHEEL_PATH}" \
-              "${SHARD_ARGS[@]}" \
-              "${EXTRA_ARGS[@]}"
+              ${SHARD_ARGS[@]+"${SHARD_ARGS[@]}"} \
+              ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
             if [ "${EFFECTIVE_EXECUTE}" = "true" ]; then
-              kaggle datasets version -p "${KAGGLE_PKG_DIR}/code-dataset" -m "Automated wheel deploy" || kaggle datasets create -p "${KAGGLE_PKG_DIR}/code-dataset"
-              EFFECTIVE_USERNAME="${EFFECTIVE_USERNAME}" WHEEL_PATH="${WHEEL_PATH}" python -c "import os; from pathlib import Path; from medaittt.kaggle.autopilot import _default_cli_runner; from medaittt.kaggle.generator import wait_for_dataset_file_size; whl = Path(os.environ['WHEEL_PATH']); wait_for_dataset_file_size(_default_cli_runner, os.environ['EFFECTIVE_USERNAME'] + '/medaittt-code', whl.name, whl.stat().st_size)"
+              if kaggle datasets files "${EFFECTIVE_USERNAME}/medaittt-code" >/dev/null 2>&1; then
+                kaggle datasets version -p "${KAGGLE_PKG_DIR}/code-dataset" -m "Automated wheel deploy"
+              else
+                kaggle datasets create -p "${KAGGLE_PKG_DIR}/code-dataset"
+              fi
+              EFFECTIVE_USERNAME="${EFFECTIVE_USERNAME}" WHEEL_PATH="${WHEEL_PATH}" python -c "import os; from pathlib import Path; from medaittt.kaggle.autopilot import _default_cli_runner; from medaittt.kaggle.generator import wait_for_dataset_file_size; whl = Path(os.environ['WHEEL_PATH']); wait_for_dataset_file_size(_default_cli_runner, os.environ['EFFECTIVE_USERNAME'] + '/medaittt-code', whl.name, whl.stat().st_size, max_attempts=36, poll_sec=5.0)"
             else
               echo "dry_run: пропуск kaggle datasets version/create"
             fi
@@ -235,8 +242,8 @@ jobs:
             medaittt kaggle-make \
               --username "${EFFECTIVE_USERNAME}" \
               --out-dir "${KAGGLE_PKG_DIR}" \
-              "${SHARD_ARGS[@]}" \
-              "${EXTRA_ARGS[@]}"
+              ${SHARD_ARGS[@]+"${SHARD_ARGS[@]}"} \
+              ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
           fi
 
       - name: Run autopilot step
@@ -276,10 +283,10 @@ jobs:
             --kernels-dir "${KAGGLE_PKG_DIR}/kernels" \
             --username "${EFFECTIVE_USERNAME}" \
             --action "${ACTION}" \
-            "${EXECUTE_ARGS[@]}" \
-            "${REM_ARGS[@]}" \
-            "${STAGE_ARGS[@]}" \
-            "${WHEEL_ARGS[@]}")"
+            ${EXECUTE_ARGS[@]+"${EXECUTE_ARGS[@]}"} \
+            ${REM_ARGS[@]+"${REM_ARGS[@]}"} \
+            ${STAGE_ARGS[@]+"${STAGE_ARGS[@]}"} \
+            ${WHEEL_ARGS[@]+"${WHEEL_ARGS[@]}"})"
           printf '%s\n' "${STEP_JSON}"
           SHOULD_OPEN="$(printf '%s' "${STEP_JSON}" | python -c "import json, sys; print(str(bool(json.load(sys.stdin).get('should_open_issue', False))).lower())")"
           printf 'should_open_issue=%s\n' "${SHOULD_OPEN}" >> "${GITHUB_OUTPUT}"

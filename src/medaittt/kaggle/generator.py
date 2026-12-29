@@ -9,6 +9,7 @@ import math
 import os
 import re
 import shutil
+import subprocess
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path, PurePosixPath
@@ -21,6 +22,23 @@ _TRAIN_A_SLUG: str = "medaittt-train-a"
 _TRAIN_B_SLUG: str = "medaittt-train-b"
 _EVAL_SLUG: str = "medaittt-eval"
 _INT_PATTERN: re.Pattern[str] = re.compile(r"^\d+$")
+_HUMAN_SIZE_PATTERN: re.Pattern[str] = re.compile(
+    r"^\s*(\d+(?:\.\d+)?)\s*(b|bytes?|kb|kib|mb|mib|gb|gib|tb|tib)\s*$",
+    re.IGNORECASE,
+)
+_UNIT_POWERS: dict[str, int] = {
+    "b": 0,
+    "byte": 0,
+    "bytes": 0,
+    "kb": 1,
+    "kib": 1,
+    "mb": 2,
+    "mib": 2,
+    "gb": 3,
+    "gib": 3,
+    "tb": 4,
+    "tib": 4,
+}
 _TABLE_BYTES_PATTERN: re.Pattern[str] = re.compile(r"(\d+)")
 _MAX_HOURS_LINE_PATTERN: re.Pattern[str] = re.compile(r"DEFAULT_MAX_HOURS\s*=\s*[0-9]+(?:\.[0-9]+)?")
 _EVAL_REGIME_CHOICES: tuple[str, ...] = (
@@ -301,6 +319,62 @@ def _extract_dataset_file_size(raw_output: str, filename: str) -> int | None:
     return _extract_size_from_csv_or_table(raw_output, filename)
 
 
+def _extract_human_size_token(raw_output: str, filename: str) -> str | None:
+    """Извлекает строковый размер с единицей измерения (например, ``145KB``, ``512B``)."""
+    lines = [line for line in raw_output.splitlines() if line.strip()]
+    if not lines:
+        return None
+    if "," in lines[0]:
+        reader = csv.DictReader(io.StringIO("\n".join(lines)))
+        for row in reader:
+            name_val = str(row.get("name") or row.get("fileName") or row.get("ref") or "")
+            if not _matches_filename(name_val, filename):
+                continue
+            for key in ("totalBytes", "bytes", "fileSize", "size"):
+                raw_val = row.get(key)
+                if raw_val is not None and _HUMAN_SIZE_PATTERN.match(str(raw_val)):
+                    return str(raw_val).strip()
+    for line in lines:
+        if filename not in line or line.lstrip().startswith(("name ", "----")):
+            continue
+        tokens = line.split()
+        if not tokens or not _matches_filename(tokens[0], filename):
+            continue
+        for token in tokens[1:]:
+            if _HUMAN_SIZE_PATTERN.match(token):
+                return token.strip()
+    return None
+
+
+def _matches_expected_file_size(
+    raw_output: str,
+    filename: str,
+    expected_bytes: int,
+) -> tuple[bool, str | int | None]:
+    """Сверяет точный размер в байтах либо округлённый формат ``kaggle datasets files --csv``."""
+    exact_bytes = _extract_dataset_file_size(raw_output, filename)
+    if exact_bytes is not None:
+        return exact_bytes == expected_bytes, exact_bytes
+    human_token = _extract_human_size_token(raw_output, filename)
+    if human_token is None:
+        return False, None
+    match = _HUMAN_SIZE_PATTERN.match(human_token)
+    if match is None:
+        return False, human_token
+    num_str, unit_raw = match.group(1), match.group(2).lower()
+    value = float(num_str)
+    power = _UNIT_POWERS[unit_raw]
+    if power == 0:
+        return int(round(value)) == expected_bytes, human_token
+    decimals = len(num_str.split(".", 1)[1]) if "." in num_str else 0
+    scales = (1024**power,) if unit_raw.endswith("ib") else (1024**power, 1000**power)
+    for scale in scales:
+        tol = 0.51 * (10.0 ** (-decimals)) * float(scale)
+        if abs(expected_bytes - value * float(scale)) <= tol:
+            return True, human_token
+    return False, human_token
+
+
 def wait_for_dataset_file_size(
     cli_runner: Callable[[list[str]], str],
     dataset_slug: str,
@@ -309,10 +383,9 @@ def wait_for_dataset_file_size(
     max_attempts: int = 20,
     poll_sec: float = 5.0,
 ) -> None:
-    """Ожидает появления точного размера файла ``expected_bytes`` в Kaggle Dataset.
+    """Ожидает появления точного (или совпадающего округлённого) размера файла в Kaggle Dataset.
 
-    Защищает от гонки статуса ``"ready"``: Kaggle CLI временно отдаёт старый размер
-    предыдущей версии ``.whl``, пока новый файл реплицируется в хранилище.
+    Защищает от гонки статуса ``"ready"`` и транзиентного ``404`` при первичной индексации.
 
     Args:
         cli_runner: Функция запуска внешней команды Kaggle CLI, возвращающая stdout.
@@ -324,7 +397,7 @@ def wait_for_dataset_file_size(
 
     Raises:
         ValueError: Если аргументы имеют недопустимые значения.
-        TimeoutError: Если точный размер не появился за ``max_attempts`` попыток.
+        TimeoutError: Если размер не совпал за ``max_attempts`` попыток.
     """
     if not dataset_slug.strip() or not filename.strip():
         raise ValueError("Параметры dataset_slug и filename не должны быть пустыми.")
@@ -335,20 +408,26 @@ def wait_for_dataset_file_size(
     if isinstance(poll_sec, bool) or poll_sec < 0.0:
         raise ValueError(f"Параметр poll_sec должен быть >= 0, получено: {poll_sec!r}")
 
-    last_seen: int | None = None
+    last_seen: str | int | None = None
+    last_error: BaseException | None = None
     cmd = ["kaggle", "datasets", "files", dataset_slug, "--csv"]
     for attempt in range(max_attempts):
-        raw_output = cli_runner(cmd)
-        size_bytes = _extract_dataset_file_size(raw_output, filename)
-        last_seen = size_bytes
-        if size_bytes == expected_bytes:
-            return
+        try:
+            raw_output = cli_runner(cmd)
+        except (RuntimeError, subprocess.CalledProcessError, OSError) as exc:
+            last_error = exc
+        else:
+            matched, seen = _matches_expected_file_size(raw_output, filename, expected_bytes)
+            last_seen = seen
+            if matched:
+                return
         if attempt + 1 < max_attempts and poll_sec > 0.0:
             time.sleep(poll_sec)
 
+    err_suffix = f", последняя ошибка CLI: {last_error}" if last_error is not None else ""
     raise TimeoutError(
         f"Размер файла {filename} в {dataset_slug} не достиг {expected_bytes} байт "
-        f"за {max_attempts} попыток (последнее значение: {last_seen})."
+        f"за {max_attempts} попыток (последнее значение: {last_seen}{err_suffix})."
     )
 
 

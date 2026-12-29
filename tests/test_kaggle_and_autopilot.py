@@ -611,6 +611,11 @@ def test_cli_lazy_imports_and_workflow_injection_safety() -> None:
     # Проверяем, что state_checkout не сохраняет extraheader и не дублирует AUTHORIZATION при push.
     state_block = wf_text.split("Checkout existing autopilot-state branch", 1)[1].split("- name:", 1)[0]
     assert "persist-credentials: false" in state_block
+    # Проверяем очистку полуинициализированного state/.git после неудавшегося checkout.
+    init_state_block = wf_text.split("Initialize autopilot-state only when branch does not exist", 1)[1].split("- name:", 1)[0]
+    assert "rm -rf state" in init_state_block
+    assert init_state_block.index("rm -rf state") < init_state_block.index("mkdir -p state")
+    assert "git checkout -B autopilot-state" in init_state_block
     # Проверяем, что jobs.autopilot.env не использует запрещённые контексты (runner/steps/job/env).
     job_env_block = wf_text.split("    env:\n", 1)[1].split("    steps:\n", 1)[0]
     for forbidden_ctx in ("${{ runner.", "${{ steps.", "${{ job.", "${{ env."):
@@ -1454,3 +1459,61 @@ def test_autopilot_cold_start_strips_missing_kernel_source_and_preserves_cli_std
         ).step(remaining_gpu_hours=20.0)
     warm_meta_a = json.loads((warm_kernels_dir / "medaittt-train-a" / "kernel-metadata.json").read_text(encoding="utf-8"))
     assert warm_meta_a["kernel_sources"] == ["tester/medaittt-train-b"]
+
+
+def test_wait_for_dataset_file_size_handles_transient_404_and_human_kb_units() -> None:
+    """Проверяет ретраи транзиентного 404 и разбор округлённых единиц Kaggle CLI (``145KB``, ``512B``)."""
+    responses: list[str | Exception] = [
+        RuntimeError("404 Not Found: dataset is still indexing"),
+        RuntimeError("404 Not Found: dataset is still indexing"),
+        "name,size,creationDate\nmedaittt-0.1.0-py3-none-any.whl,145KB,2026-12-29\n",
+    ]
+    calls = 0
+
+    def _flaky_runner(_cmd: list[str]) -> str:
+        nonlocal calls
+        item = responses[calls]
+        calls += 1
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    wait_for_dataset_file_size(
+        _flaky_runner,
+        "alerov/medaittt-code",
+        "medaittt-0.1.0-py3-none-any.whl",
+        expected_bytes=148210,
+        max_attempts=5,
+        poll_sec=0.0,
+    )
+    assert calls == 3
+
+    # Старый округлённый размер 80KB не должен приниматься вместо 148210 байт.
+    with pytest.raises(TimeoutError, match="148210"):
+        wait_for_dataset_file_size(
+            lambda _cmd: "name,size,creationDate\nmedaittt-0.1.0-py3-none-any.whl,80KB,2026-12-29\n",
+            "alerov/medaittt-code",
+            "medaittt-0.1.0-py3-none-any.whl",
+            expected_bytes=148210,
+            max_attempts=2,
+            poll_sec=0.0,
+        )
+
+    # Точная сверка для суффикса B: 512 проходит, 511 отклоняется.
+    wait_for_dataset_file_size(
+        lambda _cmd: "name,size,creationDate\nmedaittt-0.1.0-py3-none-any.whl,512B,2026-12-29\n",
+        "alerov/medaittt-code",
+        "medaittt-0.1.0-py3-none-any.whl",
+        expected_bytes=512,
+        max_attempts=2,
+        poll_sec=0.0,
+    )
+    with pytest.raises(TimeoutError, match="511"):
+        wait_for_dataset_file_size(
+            lambda _cmd: "name,size,creationDate\nmedaittt-0.1.0-py3-none-any.whl,512B,2026-12-29\n",
+            "alerov/medaittt-code",
+            "medaittt-0.1.0-py3-none-any.whl",
+            expected_bytes=511,
+            max_attempts=2,
+            poll_sec=0.0,
+        )
