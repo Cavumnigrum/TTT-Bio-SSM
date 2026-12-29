@@ -156,6 +156,15 @@ def _extract_acc_axes(mat_dict: dict[str, object], subj_idx: int, n_bins: int) -
     return nan_arr.copy(), nan_arr.copy(), nan_arr.copy()
 
 
+def _load_single_mat_var(mat_path: Path, var_name: str | None) -> np.ndarray | None:
+    """Читает ровно одну переменную из ``.mat`` файла без загрузки всего архива в RAM."""
+    if var_name is None:
+        return None
+    loaded = scipy.io.loadmat(str(mat_path), variable_names=[var_name], squeeze_me=False)
+    arr = loaded.get(var_name)
+    return arr if isinstance(arr, np.ndarray) else None
+
+
 def convert_wildppg_mat(
     mat_path: Path,
     out_tabular_dir: Path,
@@ -164,6 +173,9 @@ def convert_wildppg_mat(
     bin_dt_sec: float = 15.0,
 ) -> Path:
     """Конвертирует ``WildPPG.mat`` (cell-массивы ETH Zürich) в Parquet-таблицы субъектов.
+
+    Переменные загружаются по одной через ``variable_names`` для снижения пикового RAM;
+    для 2D-окон PPG формы ``(N_win, 200)`` при ``N_win == len(bpm)`` используется шаг ``8.0 с``.
 
     Args:
         mat_path: Путь к MATLAB v5 файлу ``WildPPG.mat``.
@@ -176,45 +188,68 @@ def convert_wildppg_mat(
     """
     if bin_dt_sec <= 0.0:
         raise ValueError(f"bin_dt_sec должен быть > 0, получено: {bin_dt_sec}")
-    mat = scipy.io.loadmat(str(mat_path), squeeze_me=False)
-    bpm_raw = mat.get("data_bpm_values")
-    if bpm_raw is None or not isinstance(bpm_raw, np.ndarray):
+    var_infos = scipy.io.whosmat(str(mat_path))
+    var_names = sorted({name for name, _shape, _dtype in var_infos})
+    if "data_bpm_values" not in var_names:
         raise ValueError("В файле WildPPG.mat отсутствует обязательный ключ 'data_bpm_values'.")
+
+    ppg_candidates = ("data_ppg_wrist", "data_ppg_chest", "data_ppg_head", "data_ppg_ankle")
+    ppg_key = next((k for k in ppg_candidates if k in var_names), None)
+    if ppg_key is None:
+        ppg_key = next((k for k in var_names if "ppg" in k.lower()), None)
+    ecg_key = next((k for k in var_names if "ecg" in k.lower()), None)
+    temp_key = next((k for k in var_names if "temp" in k.lower()), None)
+    acc_key = next((k for k in var_names if "acc" in k.lower()), None)
+
+    mat_dict: dict[str, object] = {}
+    for selected_key in ("data_bpm_values", ppg_key, ecg_key, temp_key, acc_key):
+        if selected_key is not None:
+            loaded_var = _load_single_mat_var(mat_path, selected_key)
+            if loaded_var is not None:
+                mat_dict[selected_key] = loaded_var
+
+    bpm_raw = mat_dict["data_bpm_values"]
+    assert isinstance(bpm_raw, np.ndarray)
     n_total = bpm_raw.reshape(-1).shape[0]
     n_subjects = n_total if max_subjects is None else min(n_total, max(0, max_subjects))
-
-    ppg_key = "data_ppg_wrist" if "data_ppg_wrist" in mat else next(
-        (k for k in sorted(mat) if not k.startswith("__") and "ppg" in k.lower()), None
-    )
-    ecg_key = next((k for k in sorted(mat) if not k.startswith("__") and "ecg" in k.lower()), None)
-    temp_key = next((k for k in sorted(mat) if not k.startswith("__") and "temp" in k.lower()), None)
 
     out_dir = Path(out_tabular_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     for subj_idx in range(n_subjects):
-        bpm = _extract_cell_entry(mat, "data_bpm_values", subj_idx)
+        bpm = _extract_cell_entry(mat_dict, "data_bpm_values", subj_idx)
         if bpm is None or bpm.size == 0:
             continue
         bpm_1d = bpm.reshape(-1).astype(np.float64)
         # Отсекаем физиологически невозможные значения пульса, оставляя NaN в маске.
         bpm_1d[(~np.isfinite(bpm_1d)) | (bpm_1d < 25.0) | (bpm_1d > 240.0)] = np.nan
-        total_sec = float(bpm_1d.shape[0])
+        ppg_entry = _extract_cell_entry(mat_dict, ppg_key, subj_idx) if ppg_key is not None else None
+        # В реальном WildPPG.mat окна PPG имеют форму (N_win, 200) @ 25 Гц = 8.0 с на окно.
+        is_wildppg_windows = (
+            ppg_entry is not None
+            and ppg_entry.ndim == 2
+            and ppg_entry.shape[1] == 200
+            and ppg_entry.shape[0] == bpm_1d.shape[0]
+        )
+        raw_dt_sec = 8.0 if is_wildppg_windows else 1.0
+        total_sec = float(bpm_1d.shape[0]) * raw_dt_sec
         n_bins = max(1, int(math.ceil(total_sec / bin_dt_sec)))
         t_sec = np.arange(n_bins, dtype=np.float64) * float(bin_dt_sec)
+        ecg_entry = _extract_cell_entry(mat_dict, ecg_key, subj_idx) if ecg_key is not None else None
+        temp_entry = _extract_cell_entry(mat_dict, temp_key, subj_idx) if temp_key is not None else None
         cols: dict[str, np.ndarray] = {
             "t_sec": t_sec,
             "HR": _bin_mean_1d(bpm_1d, n_bins),
-            "PPG": _bin_mean_1d(_extract_cell_entry(mat, ppg_key, subj_idx), n_bins)
-            if ppg_key and _extract_cell_entry(mat, ppg_key, subj_idx) is not None
+            "PPG": _bin_mean_1d(ppg_entry, n_bins)
+            if ppg_entry is not None
             else np.full(n_bins, np.nan, dtype=np.float32),
-            "ECG": _bin_mean_1d(_extract_cell_entry(mat, ecg_key, subj_idx), n_bins)
-            if ecg_key and _extract_cell_entry(mat, ecg_key, subj_idx) is not None
+            "ECG": _bin_mean_1d(ecg_entry, n_bins)
+            if ecg_entry is not None
             else np.full(n_bins, np.nan, dtype=np.float32),
-            "TEMP": _bin_mean_1d(_extract_cell_entry(mat, temp_key, subj_idx), n_bins)
-            if temp_key and _extract_cell_entry(mat, temp_key, subj_idx) is not None
+            "TEMP": _bin_mean_1d(temp_entry, n_bins)
+            if temp_entry is not None
             else np.full(n_bins, np.nan, dtype=np.float32),
         }
-        acc_x, acc_y, acc_z = _extract_acc_axes(mat, subj_idx, n_bins)
+        acc_x, acc_y, acc_z = _extract_acc_axes(mat_dict, subj_idx, n_bins)
         cols["ACC_X"] = acc_x
         cols["ACC_Y"] = acc_y
         cols["ACC_Z"] = acc_z

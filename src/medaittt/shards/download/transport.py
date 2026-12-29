@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import ssl
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -19,6 +22,8 @@ BytesFetchFn = Callable[[str], bytes]
 _RETRYABLE_HTTP_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 _USER_AGENT: str = "MedAITTT-Downloader/0.1"
 _CLOCK_SAFE_DATASETS: str = "wildppg, vitaldb, tolife_copd, stanford_covid, perheart"
+_CONTENT_RANGE_TOTAL_RE: re.Pattern[str] = re.compile(r"bytes\s+(?:\d+-\d+|\*)/(\d+)", re.IGNORECASE)
+_PROGRESS_INTERVAL_SEC: float = 0.5
 
 
 def validate_https_url(url: str) -> None:
@@ -78,42 +83,181 @@ def _open_https(
     return urllib.request.urlopen(req, timeout=timeout_sec, context=context)
 
 
+def _complete_marker_path(target: Path) -> Path:
+    """Возвращает путь к маркеру полностью завершённой загрузки рядом с файлом."""
+    return target.with_name(f"{target.name}.complete.json")
+
+
+def _is_complete_cached(target: Path) -> bool:
+    """Проверяет, что файл полностью докачан и соответствует размеру из маркера."""
+    marker = _complete_marker_path(target)
+    if not target.is_file() or not marker.is_file():
+        return False
+    size_bytes = target.stat().st_size
+    if size_bytes <= 0:
+        return False
+    try:
+        meta = json.loads(marker.read_text(encoding="utf-8"))
+        return int(meta.get("size_bytes", -1)) == size_bytes
+    except (OSError, json.JSONDecodeError, ValueError, TypeError):
+        return False
+
+
+def _write_complete_marker(target: Path, url: str, size_bytes: int) -> None:
+    """Атомарно записывает ``.complete.json`` в UTF-8 без BOM после полной загрузки."""
+    marker = _complete_marker_path(target)
+    tmp_marker = marker.with_name(f"{marker.name}.tmp")
+    payload = json.dumps({"url": url, "size_bytes": int(size_bytes)}, indent=2, ensure_ascii=False) + "\n"
+    try:
+        with tmp_marker.open("w", encoding="utf-8", newline="\n") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_marker, marker)
+    except BaseException:
+        tmp_marker.unlink(missing_ok=True)
+        raise
+
+
+def _header_get(headers: Any, name: str) -> str | None:
+    """Регистронезависимо читает заголовок ответа из mapping/HTTPMessage."""
+    if headers is None:
+        return None
+    val = headers.get(name)
+    if val is not None:
+        return str(val)
+    if hasattr(headers, "items"):
+        target_low = name.lower()
+        for k, v in headers.items():
+            if str(k).lower() == target_low:
+                return str(v)
+    return None
+
+
+def _parse_content_range_total(raw_range: str | None) -> int | None:
+    """Извлекает полный размер объекта из заголовка ``Content-Range``."""
+    if not raw_range:
+        return None
+    match = _CONTENT_RANGE_TOTAL_RE.search(raw_range)
+    return int(match.group(1)) if match is not None else None
+
+
+def _parse_expected_sizes(
+    headers: Any,
+    status: int,
+    offset: int,
+) -> tuple[int | None, int | None]:
+    """Возвращает ``(expected_stream_bytes, expected_total_bytes)`` по заголовкам ответа."""
+    raw_len = _header_get(headers, "Content-Length")
+    stream_bytes: int | None = None
+    if raw_len is not None:
+        try:
+            parsed_len = int(raw_len.strip())
+            if parsed_len >= 0:
+                stream_bytes = parsed_len
+        except ValueError:
+            stream_bytes = None
+
+    total_bytes = _parse_content_range_total(_header_get(headers, "Content-Range"))
+    if status == 200 and stream_bytes is not None:
+        total_bytes = stream_bytes
+    elif status == 206:
+        if total_bytes is None and stream_bytes is not None:
+            total_bytes = offset + stream_bytes
+        elif stream_bytes is None and total_bytes is not None:
+            stream_bytes = max(0, total_bytes - offset)
+    return stream_bytes, total_bytes
+
+
+def _print_progress(name: str, current_bytes: int, total_bytes: int | None, *, final: bool = False) -> None:
+    """Печатает компактный однострочный прогресс скачивания в ``stderr``."""
+    cur_mb = current_bytes / (1024.0 * 1024.0)
+    if total_bytes is not None and total_bytes > 0:
+        tot_mb = total_bytes / (1024.0 * 1024.0)
+        pct = min(100.0, 100.0 * current_bytes / total_bytes)
+        line = f"\r[download] {name}: {cur_mb:.1f} / {tot_mb:.1f} MB ({pct:.1f}%)"
+    else:
+        line = f"\r[download] {name}: {cur_mb:.1f} MB"
+    sys.stderr.write(line + ("\n" if final else ""))
+    sys.stderr.flush()
+
+
 def _stream_response_to_part(
     resp: Any,
     part_path: Path,
     *,
     append: bool,
     chunk_size: int,
-) -> None:
-    """Потоково записывает тело HTTP-ответа в ``.part`` файл с ``fsync``."""
+    initial_offset: int,
+    total_bytes: int | None,
+    show_progress: bool,
+) -> int:
+    """Потоково записывает тело HTTP-ответа в ``.part`` файл с ``fsync`` и возвращает число байт."""
     mode = "ab" if append else "wb"
+    bytes_read = 0
+    base_offset = initial_offset if append else 0
+    last_report = 0.0
+    display_name = part_path.name[:-5] if part_path.name.endswith(".part") else part_path.name
     with part_path.open(mode) as handle:
         while True:
             chunk = resp.read(chunk_size)
             if not chunk:
                 break
             handle.write(chunk)
+            bytes_read += len(chunk)
+            if show_progress:
+                now = time.monotonic()
+                if now - last_report >= _PROGRESS_INTERVAL_SEC:
+                    _print_progress(display_name, base_offset + bytes_read, total_bytes)
+                    last_report = now
         handle.flush()
         os.fsync(handle.fileno())
+    if show_progress and bytes_read > 0:
+        _print_progress(display_name, base_offset + bytes_read, total_bytes)
+    return bytes_read
+
+
+def _handle_range_416(
+    exc: urllib.error.HTTPError,
+    part_path: Path,
+    target: Path,
+    url: str,
+    offset: int,
+) -> str:
+    """Обрабатывает HTTP 416: возвращает ``done``, ``restart`` или выбрасывает ошибку."""
+    total_bytes = _parse_content_range_total(_header_get(exc.headers, "Content-Range"))
+    if offset > 0 and total_bytes is not None:
+        if total_bytes == offset and part_path.is_file():
+            os.replace(part_path, target)
+            _write_complete_marker(target, url, total_bytes)
+            return "done"
+        if offset > total_bytes:
+            part_path.unlink(missing_ok=True)
+            return "restart"
+    raise RuntimeError(f"HTTP 416 при скачивании {url}: {exc.reason}") from exc
 
 
 def download_https_file(
     url: str,
     dest_path: Path,
     *,
-    timeout_sec: float = 30.0,
-    max_retries: int = 3,
+    timeout_sec: float = 60.0,
+    max_retries: int = 5,
+    max_segments: int = 100,
     chunk_size: int = 1024 * 1024,
+    show_progress: bool = True,
     opener: Callable[..., Any] | None = None,
 ) -> Path:
-    """Скачивает файл по HTTPS атомарно с поддержкой идемпотентного кэша и докачки ``Range``.
+    """Скачивает файл по HTTPS с проверкой полноты потока, маркером кэша и докачкой ``Range``.
 
     Args:
         url: Прямой HTTPS-адрес файла.
         dest_path: Целевой путь на диске.
         timeout_sec: Таймаут сетевой операции в секундах.
-        max_retries: Максимальное число попыток при временных сбоях сети/сервера.
+        max_retries: Лимит последовательных попыток без прироста байт.
+        max_segments: Максимальное число ``Range``-сегментов для докачки крупных архивов.
         chunk_size: Размер потокового буфера в байтах.
+        show_progress: Выводить ли однострочный прогресс в ``stderr``.
         opener: Необязательная подмена ``urlopen`` исключительно для тестов границы.
 
     Returns:
@@ -125,42 +269,95 @@ def download_https_file(
     """
     validate_https_url(url)
     target = Path(dest_path)
-    if target.is_file() and target.stat().st_size > 0:
+    if _is_complete_cached(target):
         return target
     if max_retries < 1:
         raise ValueError(f"max_retries должен быть >= 1, получено: {max_retries}.")
+    if max_segments < 1:
+        raise ValueError(f"max_segments должен быть >= 1, получено: {max_segments}.")
 
     target.parent.mkdir(parents=True, exist_ok=True)
     part_path = target.with_name(f"{target.name}.part")
+    # Мигрируем ранее недокачанный файл без .complete.json в .part, чтобы не терять трафик.
+    if target.is_file() and target.stat().st_size > 0 and not part_path.is_file():
+        os.replace(target, part_path)
+
+    stall_attempts = 0
     last_exc: BaseException | None = None
 
-    for attempt in range(max_retries):
+    for _segment in range(max_segments):
         offset = part_path.stat().st_size if part_path.is_file() else 0
         headers = {"Range": f"bytes={offset}-"} if offset > 0 else {}
         try:
             with _open_https(url, timeout_sec, headers=headers, opener=opener) as resp:
-                status = getattr(resp, "status", 200)
+                status = int(getattr(resp, "status", 200))
+                resp_headers = getattr(resp, "headers", None)
+                expected_stream, expected_total = _parse_expected_sizes(resp_headers, status, offset)
                 append = offset > 0 and status == 206
-                _stream_response_to_part(resp, part_path, append=append, chunk_size=chunk_size)
+                bytes_read = _stream_response_to_part(
+                    resp,
+                    part_path,
+                    append=append,
+                    chunk_size=chunk_size,
+                    initial_offset=offset,
+                    total_bytes=expected_total,
+                    show_progress=show_progress,
+                )
+            current_size = part_path.stat().st_size if part_path.is_file() else 0
+            truncated_stream = expected_stream is not None and bytes_read < expected_stream
+            truncated_total = expected_total is not None and current_size < expected_total
+            if truncated_stream or truncated_total:
+                last_exc = ConnectionError(
+                    f"Преждевременный обрыв потока: получено {current_size} из {expected_total} байт"
+                )
+                if current_size > offset:
+                    stall_attempts = 0
+                    time.sleep(0.2)
+                    continue
+                stall_attempts += 1
+                if stall_attempts >= max_retries:
+                    break
+                time.sleep(min(2.0 ** (stall_attempts - 1), 4.0))
+                continue
+
+            if show_progress:
+                _print_progress(target.name, current_size, expected_total or current_size, final=True)
             os.replace(part_path, target)
+            _write_complete_marker(target, url, current_size)
             return target
         except urllib.error.HTTPError as exc:
             wrapped = _wrap_ssl_error(url, exc)
             if wrapped is not None:
                 raise wrapped from exc
+            if exc.code == 416:
+                action = _handle_range_416(exc, part_path, target, url, offset)
+                if action == "done":
+                    return target
+                stall_attempts = 0
+                continue
             last_exc = exc
-            if exc.code not in _RETRYABLE_HTTP_CODES or attempt + 1 >= max_retries:
+            if exc.code not in _RETRYABLE_HTTP_CODES:
                 raise RuntimeError(f"HTTP {exc.code} при скачивании {url}: {exc.reason}") from exc
+            stall_attempts += 1
         except (ssl.SSLCertVerificationError, urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
             wrapped = _wrap_ssl_error(url, exc)
             if wrapped is not None:
                 raise wrapped from exc
             last_exc = exc
-            if attempt + 1 >= max_retries:
-                break
-        time.sleep(min(2.0**attempt, 4.0))
+            new_size = part_path.stat().st_size if part_path.is_file() else 0
+            if new_size > offset:
+                stall_attempts = 0
+                time.sleep(0.2)
+                continue
+            stall_attempts += 1
 
-    raise RuntimeError(f"Не удалось скачать {url} за {max_retries} попытки: {last_exc}") from last_exc
+        if stall_attempts >= max_retries:
+            break
+        time.sleep(min(2.0 ** (stall_attempts - 1), 4.0))
+
+    raise RuntimeError(
+        f"Не удалось полностью скачать {url} (stalls={stall_attempts}, max_segments={max_segments}): {last_exc}"
+    ) from last_exc
 
 
 def fetch_https_bytes(

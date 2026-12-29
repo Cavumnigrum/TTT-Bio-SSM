@@ -301,3 +301,99 @@ def test_stanford_bidmc_waves_edf_and_cli_lazy_imports(tmp_path: Path) -> None:
         check=False,
     )
     assert proc.returncode == 0, f"CLI потянул тяжёлые импорты: {proc.stderr}"
+
+
+class _FakeHttpResponse:
+    """Минимальная имитация HTTPResponse для тестов обрыва и Range-докачки."""
+
+    def __init__(self, status: int, headers: dict[str, str], payload: bytes) -> None:
+        self.status = status
+        self.headers = headers
+        self._buf = io.BytesIO(payload)
+
+    def read(self, size: int = -1) -> bytes:
+        return self._buf.read(size)
+
+    def __enter__(self) -> _FakeHttpResponse:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        self._buf.close()
+
+
+def test_download_truncated_stream_resumes_and_migrates_legacy_cache(tmp_path: Path) -> None:
+    """Проверяет автодокачку оборванного потока без исключения и миграцию кэша без маркера."""
+    full_data = bytes((i * 37) % 256 for i in range(10_000))
+
+    # 1. Имитация тихого обрыва TCP после 4000 из 10000 байт -> Range-докачка хвоста.
+    seen_ranges: list[str | None] = []
+
+    def _trunc_opener(req: object, timeout: float = 60.0) -> _FakeHttpResponse:
+        _ = timeout
+        rng_hdr = req.headers.get("Range") if hasattr(req, "headers") else None  # type: ignore[union-attr]
+        seen_ranges.append(rng_hdr)
+        if rng_hdr is None:
+            return _FakeHttpResponse(200, {"Content-Length": "10000"}, full_data[:4000])
+        assert rng_hdr == "bytes=4000-"
+        return _FakeHttpResponse(
+            206,
+            {"Content-Length": "6000", "Content-Range": "bytes 4000-9999/10000"},
+            full_data[4000:],
+        )
+
+    dst = tmp_path / "trunc.bin"
+    out = download_https_file("https://example.com/trunc.bin", dst, show_progress=False, opener=_trunc_opener)
+    assert out == dst
+    assert dst.read_bytes() == full_data
+    assert seen_ranges == [None, "bytes=4000-"]
+    assert dst.with_name("trunc.bin.complete.json").is_file()
+
+    # 2. Миграция уже существующего усечённого файла (3500 байт) без .complete.json.
+    legacy_dst = tmp_path / "legacy.bin"
+    legacy_dst.write_bytes(full_data[:3500])
+    legacy_calls: list[str | None] = []
+
+    def _legacy_opener(req: object, timeout: float = 60.0) -> _FakeHttpResponse:
+        _ = timeout
+        rng_hdr = req.headers.get("Range") if hasattr(req, "headers") else None  # type: ignore[union-attr]
+        legacy_calls.append(rng_hdr)
+        assert rng_hdr == "bytes=3500-"
+        return _FakeHttpResponse(
+            206,
+            {"Content-Length": "6500", "Content-Range": "bytes 3500-9999/10000"},
+            full_data[3500:],
+        )
+
+    download_https_file("https://example.com/legacy.bin", legacy_dst, show_progress=False, opener=_legacy_opener)
+    assert legacy_dst.read_bytes() == full_data
+    assert legacy_calls == ["bytes=3500-"]
+
+    # Повторный вызов при наличии валидного .complete.json не должен обращаться в сеть.
+    download_https_file("https://example.com/legacy.bin", legacy_dst, show_progress=False, opener=_legacy_opener)
+    assert len(legacy_calls) == 1
+
+
+def test_wildppg_2d_windows_use_8sec_step(tmp_path: Path) -> None:
+    """Для реальной 2D-структуры WildPPG ``(N_win, 200)`` шаг окна равен ``8.0 с``."""
+    mat_src = tmp_path / "wildppg_2d.mat"
+    bpm_cells = np.empty((1, 1), dtype=object)
+    ppg_cells = np.empty((1, 1), dtype=object)
+    bpm_cells[0, 0] = np.full((10, 1), 68.0, dtype=np.float64)
+    ppg_cells[0, 0] = np.ones((10, 200), dtype=np.float64) * 0.5
+    scipy.io.savemat(str(mat_src), {"data_bpm_values": bpm_cells, "data_ppg_wrist": ppg_cells})
+
+    shard_dir = download_and_compile_dataset(
+        "wildppg",
+        tmp_path / "wildppg_2d_shard",
+        dt_sec=16.0,
+        write_events=False,
+        download_fn=lambda _url, dst: (dst.write_bytes(mat_src.read_bytes()) and dst) or dst,
+    )
+    with TokenShardReader(shard_dir) as reader:
+        entry = reader.list_subjects()[0]
+        # 10 окон * 8.0 с = 80.0 с; при bin_dt_sec=16.0 с получаем 5 токенов [0, 16, 32, 48, 64].
+        assert entry.n_tokens == 5
+        batch = reader.read_window(0, 0, 5)
+        assert math.isclose(float(batch.t_sec[-1]), 64.0, abs_tol=1e-6)
+        assert math.isclose(float(batch.x_num[0, 0]), 68.0, abs_tol=1e-4)
+        assert math.isclose(float(batch.x_num[0, 1]), 0.5, abs_tol=1e-4)
