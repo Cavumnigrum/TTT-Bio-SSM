@@ -12,7 +12,7 @@
   "last_session_hours": 10.75,
   "issue_payload": null,
   "issue_opened_for_ts": null,
-  "last_decision": "push:medaittt-train-a:10.7500",
+  "last_decision": "dry_run_retry:medaittt-train-a:10.7500",
   "history": [
     {
       "ts_utc": "2026-12-29T20:10:41.865219+00:00",
@@ -28,7 +28,12 @@
       "ts_utc": "2026-12-29T22:13:39.197376+00:00",
       "event": "push_slot",
       "detail": "slot=medaittt-train-a, hours=10.75"
+    },
+    {
+      "ts_utc": "2026-12-29T22:58:16.540762+00:00",
+      "event": "dry_run_retry",
+      "detail": "Статус Kaggle Kernel: error"
     }
   ],
-  "updated_at_utc": "2026-12-29T22:13:39.197391+00:00"
+  "updated_at_utc": "2026-12-29T22:58:16.540775+00:00"
 }
