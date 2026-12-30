@@ -113,6 +113,23 @@ def _resolve_backend(backend: str, use_cpu: bool) -> str:
     return spec
 
 
+def _init_process_group_compat(init_kwargs: dict[str, Any]) -> None:
+    """Инициализирует процесс-группу DDP с откатом ``use_libuv=0`` для сборок без ``libuv``."""
+    try:
+        dist.init_process_group(**init_kwargs)
+    except RuntimeError as exc:
+        method = str(init_kwargs.get("init_method", ""))
+        if "libuv" not in str(exc).lower() or "?" in method:
+            raise
+        # Windows-сборки PyTorch без libuv требуют явного отключения use_libuv; на PyTorch >= 2.16 эта ветка не вызывается.
+        retry_kwargs = dict(init_kwargs)
+        if method == "env://":
+            os.environ["USE_LIBUV"] = "0"
+        else:
+            retry_kwargs["init_method"] = f"{method}?use_libuv=0"
+        dist.init_process_group(**retry_kwargs)
+
+
 def _ddp_worker(
     local_rank: int,
     payload: dict[str, Any],
@@ -143,7 +160,7 @@ def _ddp_worker(
     if backend == "nccl" and device.type == "cuda":
         # Явный device_id устраняет UserWarning в barrier() на много-GPU хостах.
         init_kwargs["device_id"] = device
-    dist.init_process_group(**init_kwargs)
+    _init_process_group_compat(init_kwargs)
     readers: list[TokenShardReader] = []
     try:
         session_cfg = TrainSessionConfig(**payload["session_cfg"])

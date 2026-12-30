@@ -294,7 +294,12 @@ def test_closed_loop_phi_ref_couples_top_ettt5_to_bottom_biossm0(use_half: bool)
     ref_b_saved = _clone_fast_pair(ref_b)
 
     flat_h_prev = carry.flatten_states()
-    v_raw = torch.randn_like(flat_h_prev, generator=gen)
+    v_raw = torch.randn(
+        flat_h_prev.shape,
+        dtype=flat_h_prev.dtype,
+        device=flat_h_prev.device,
+        generator=gen,
+    )
     v_unit = v_raw / v_raw.norm(dim=-1, keepdim=True).clamp_min(1e-12)
     eps = 1e-3
     u_exo_next = torch.randn(batch_size, EXO_DIM, generator=gen)
@@ -458,7 +463,12 @@ def test_biossm_step_force_fp32_matches_default_and_phi_ref_matches_quantized_fp
         prev_x_enc=0.3 * torch.randn(batch_size, cfg.d_model, generator=gen),
     )
     flat_h_prev = carry.flatten_states()
-    v_raw = torch.randn_like(flat_h_prev, generator=gen)
+    v_raw = torch.randn(
+        flat_h_prev.shape,
+        dtype=flat_h_prev.dtype,
+        device=flat_h_prev.device,
+        generator=gen,
+    )
     v_unit = v_raw / v_raw.norm(dim=-1, keepdim=True).clamp_min(1e-12)
     eps = 1e-3
     ref_states = (

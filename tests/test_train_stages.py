@@ -1238,3 +1238,60 @@ def test_runner_live_logging_nonfinite_guard_and_circuit_breaker(
         with pytest.raises(RuntimeError, match="non-finite"):
             r_cb.run()
         assert (ws_cb / "checkpoint.pt").read_bytes() == ckpt_bytes_before
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Требуется CUDA GPU")
+def test_cuda_amp_fp16_gradscaler_extreme_exo_and_live_vram_log(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Проверяет AMP FP16 + GradScaler на CUDA с выбросами u_exo/x_num и выводом scale/mem."""
+    shard_dir = _build_synthetic_shard(tmp_path / "shard_cuda_amp", n_subjects=6, n_tokens=64)
+    device = torch.device("cuda:0")
+    with TokenShardReader(shard_dir) as reader:
+        sampler = DeterministicShardSampler([reader], split="pretrain_train", seq_len=24)
+        orig_sample = sampler.sample_stage1_batch
+
+        def _sample_with_extreme_step(
+            run_seed: int,
+            global_step: int,
+            batch_size: int,
+            mask_channel_prob: float = 0.3,
+            **kwargs: object,
+        ) -> TokenBatch:
+            batch = orig_sample(run_seed, global_step, batch_size, mask_channel_prob, **kwargs)  # type: ignore[arg-type]
+            if global_step != 1:
+                return batch
+            u_exo = batch.u_exo.clone()
+            u_exo[..., 8] = 75000.0
+            x_num = batch.x_num.clone()
+            x_num[..., 0] = 80000.0
+            return TokenBatch(
+                t_sec=batch.t_sec,
+                dt_sec=batch.dt_sec,
+                x_num=x_num,
+                m_num=batch.m_num,
+                delta_num=batch.delta_num,
+                sqi=batch.sqi,
+                u_exo=u_exo,
+                m_exo=batch.m_exo,
+                x_wave=batch.x_wave,
+                m_wave=batch.m_wave,
+                valid_mask=batch.valid_mask,
+            )
+
+        monkeypatch.setattr(sampler, "sample_stage1_batch", _sample_with_extreme_step)
+        cfg = TrainSessionConfig(
+            stage=1, run_seed=97, total_steps=4, batch_size=2, seq_len=24, checkpoint_every=4, log_every=1
+        )
+        model = MedAITTTModel(ModelConfig.tiny()).to(device)
+        runner = TimeBudgetSessionRunner(model, sampler, cfg, tmp_path / "ws_cuda", device=device)
+        summary = runner.run()
+        out_text = capsys.readouterr().out
+        assert summary["amp_enabled"] is True
+        assert summary["status"] == "completed"
+        assert summary["last_loss"] is not None and math.isfinite(float(summary["last_loss"]))
+        assert "scale=" in out_text and "mem=" in out_text
+        for name, param in runner.model.named_parameters():
+            assert torch.isfinite(param).all(), f"Неконечный параметр на CUDA: {name}"
