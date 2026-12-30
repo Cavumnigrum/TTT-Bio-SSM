@@ -1144,3 +1144,97 @@ def test_ddp_multiprocess_stage1_and_stage2_cli_and_resume(tmp_path: Path) -> No
     for line in _assert_utf8_no_bom(work_s2 / "metrics.jsonl").strip().splitlines():
         rec = json.loads(line)
         assert math.isfinite(rec["loss"]) and math.isfinite(rec["eta_cal_mean"])
+
+
+def test_runner_live_logging_nonfinite_guard_and_circuit_breaker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Проверяет живые логи, неизменность fingerprint, пропуск NaN и circuit-breaker."""
+    import medaittt.train.stages as stages_mod
+
+    shard_dir = _build_synthetic_shard(tmp_path / "shard_log", n_subjects=6, n_tokens=64)
+
+    with TokenShardReader(shard_dir) as reader:
+        sampler = DeterministicShardSampler([reader], split="pretrain_train", seq_len=24)
+
+        # 1. log_every и max_consecutive_nonfinite не меняют config_fingerprint.
+        cfg_silent = TrainSessionConfig(
+            stage=1, run_seed=91, total_steps=4, batch_size=2, seq_len=24, checkpoint_every=2, log_every=0
+        )
+        cfg_logged = TrainSessionConfig(
+            stage=1,
+            run_seed=91,
+            total_steps=4,
+            batch_size=2,
+            seq_len=24,
+            checkpoint_every=2,
+            log_every=2,
+            max_consecutive_nonfinite=3,
+        )
+        r_silent = TimeBudgetSessionRunner(MedAITTTModel(ModelConfig.tiny()), sampler, cfg_silent, tmp_path / "ws_s")
+        r_logged = TimeBudgetSessionRunner(MedAITTTModel(ModelConfig.tiny()), sampler, cfg_logged, tmp_path / "ws_l")
+        assert r_silent.config_fingerprint == r_logged.config_fingerprint
+
+        # 2. Интерактивный вывод метрик и поля grad_norm / skipped в metrics.jsonl.
+        summary_ok = r_logged.run()
+        assert summary_ok["status"] == "completed"
+        assert summary_ok["skipped_steps"] == 0
+        out_text = capsys.readouterr().out
+        for token in ("[MedAITTT]", "[stage=1", "loss=", "ema=", "jepa=", "vic=", "aux=", "gnorm=", "tok/s", "eta="):
+            assert token in out_text, f"В живом логе отсутствует {token!r}:\n{out_text}"
+        metric_lines = [json.loads(ln) for ln in _assert_utf8_no_bom(r_logged.metrics_path).splitlines()]
+        assert len(metric_lines) == 4
+        assert all("grad_norm" in rec and rec["skipped"] is False for rec in metric_lines)
+
+        # 3. Единичный NaN пропускается, last_loss и веса остаются конечными, skipped_steps == 1.
+        orig_jepa = stages_mod._compute_multih_jepa_loss
+        call_counter = {"n": 0}
+
+        def _nan_once(model: MedAITTTModel, batch: TokenBatch, out: object) -> Tensor:
+            call_counter["n"] += 1
+            val = orig_jepa(model, batch, out)  # type: ignore[arg-type]
+            if call_counter["n"] == 2:
+                return val * float("nan")
+            return val
+
+        monkeypatch.setattr(stages_mod, "_compute_multih_jepa_loss", _nan_once)
+        r_skip = TimeBudgetSessionRunner(MedAITTTModel(ModelConfig.tiny()), sampler, cfg_logged, tmp_path / "ws_skip")
+        summary_skip = r_skip.run()
+        assert summary_skip["status"] == "completed"
+        assert summary_skip["skipped_steps"] == 1
+        assert summary_skip["last_loss"] is not None and math.isfinite(float(summary_skip["last_loss"]))
+        skip_out = capsys.readouterr().out
+        assert "[WARN]" in skip_out
+        for name, param in r_skip.model.named_parameters():
+            assert torch.isfinite(param).all(), f"Параметр {name} испортился на NaN-шаге"
+
+        # 4. Предохранитель (3 подряд NaN): RuntimeError без перезаписи валидного checkpoint.pt.
+        monkeypatch.setattr(stages_mod, "_compute_multih_jepa_loss", orig_jepa)
+        ws_cb = tmp_path / "ws_cb"
+        r_cb = TimeBudgetSessionRunner(
+            MedAITTTModel(ModelConfig.tiny()),
+            sampler,
+            TrainSessionConfig(
+                stage=1,
+                run_seed=92,
+                total_steps=6,
+                batch_size=2,
+                seq_len=24,
+                checkpoint_every=2,
+                log_every=1,
+                max_consecutive_nonfinite=3,
+            ),
+            ws_cb,
+        )
+        r_cb.run(max_steps=2)
+        ckpt_bytes_before = (ws_cb / "checkpoint.pt").read_bytes()
+
+        def _always_nan(model: MedAITTTModel, batch: TokenBatch, out: object) -> Tensor:
+            return orig_jepa(model, batch, out) * float("nan")  # type: ignore[arg-type]
+
+        monkeypatch.setattr(stages_mod, "_compute_multih_jepa_loss", _always_nan)
+        with pytest.raises(RuntimeError, match="non-finite"):
+            r_cb.run()
+        assert (ws_cb / "checkpoint.pt").read_bytes() == ckpt_bytes_before

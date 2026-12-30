@@ -167,6 +167,39 @@ def _filter_valid_shard_dirs(candidates: Sequence[Path]) -> list[Path]:
     return valid
 
 
+def _notebook_finite_session_helper_code() -> str:
+    """Возвращает stdlib-код отбора чекпоинтов с конечным ``last_loss`` для ноутбуков Kaggle."""
+    return """def _select_valid_checkpoint_candidates(input_root: Path):
+    items = []
+    for session_file in input_root.rglob('session.json'):
+        ckpt_file = session_file.parent / 'checkpoint.pt'
+        if not ckpt_file.exists():
+            continue
+        try:
+            info = json.loads(session_file.read_text(encoding='utf-8'))
+        except Exception as exc:
+            sys.stderr.write(f'WARNING: Пропуск повреждённого session.json {session_file}: {exc}\\n')
+            continue
+        raw_loss = info.get('last_loss')
+        try:
+            loss_val = float(raw_loss)
+        except (TypeError, ValueError):
+            loss_val = float('nan')
+        if raw_loss is None or isinstance(raw_loss, bool) or not math.isfinite(loss_val):
+            sys.stderr.write(
+                f'WARNING: Пропуск чекпоинта с неконечным last_loss ({raw_loss!r}): {session_file}\\n'
+            )
+            continue
+        items.append({
+            'stage': int(info.get('stage', 1)),
+            'global_step': int(info.get('global_step', -1)),
+            'session_file': session_file,
+            'ckpt_file': ckpt_file,
+        })
+    items.sort(key=lambda item: (item['stage'], item['global_step']), reverse=True)
+    return items"""
+
+
 def _notebook_shard_validator_code() -> str:
     """Возвращает stdlib-код валидации шардов для встраивания в ячейки ноутбуков Kaggle."""
     return f"""def _check_shard_complete(sdir: Path):
@@ -720,28 +753,16 @@ def _train_worker_cell(
         "resume_src = None\n"
         "init_from_args = []"
         if is_init
-        else f"""# Ищем самый свежий чекпоинт текущего этапа либо стартуем Этап 2 из лучшего Этапа 1.
+        else f"""# Ищем самый свежий валидный чекпоинт текущего этапа либо стартуем Этап 2 из лучшего Этапа 1.
 target_stage = {train_stage}
-same_stage = []
-stage1_candidates = []
-for session_file in Path('/kaggle/input').rglob('session.json'):
-    ckpt_file = session_file.parent / 'checkpoint.pt'
-    if not ckpt_file.exists():
-        continue
-    info = json.loads(session_file.read_text(encoding='utf-8'))
-    cand_stage = int(info.get('stage', 1))
-    cand_step = int(info.get('global_step', -1))
-    if cand_stage == target_stage:
-        same_stage.append((cand_step, session_file.parent))
-    elif cand_stage == 1:
-        stage1_candidates.append((cand_step, session_file.parent))
-same_stage.sort(key=lambda pair: pair[0], reverse=True)
-stage1_candidates.sort(key=lambda pair: pair[0], reverse=True)
-resume_src = same_stage[0][1] if same_stage else None
+valid_ckpts = _select_valid_checkpoint_candidates(Path('/kaggle/input'))
+same_stage = [item for item in valid_ckpts if item['stage'] == target_stage]
+stage1_candidates = [item for item in valid_ckpts if item['stage'] == 1]
+resume_src = same_stage[0]['session_file'].parent if same_stage else None
 init_from_args = []
 if resume_src is None and target_stage == 2 and stage1_candidates:
     # Не копируем session.json Этапа 1 в work_dir, чтобы не вызвать CheckpointFingerprintMismatchError.
-    stage1_src = stage1_candidates[0][1]
+    stage1_src = stage1_candidates[0]['session_file'].parent
     init_from_args = ['--init-from', str(stage1_src / 'checkpoint.pt')]
     print('Starting Stage 2 from Stage 1 checkpoint:', stage1_src / 'checkpoint.pt')"""
     )
@@ -754,16 +775,20 @@ if resume_src is None and target_stage == 2 and stage1_candidates:
         else ""
     )
     return f"""import json
+import math
 import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
+os.environ.setdefault('PYTHONUNBUFFERED', '1')
 os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
 
 # Autopilot обновляет DEFAULT_MAX_HOURS прямо в ноутбуке перед push для fill-in сессий.
 DEFAULT_MAX_HOURS = {max_hours:.4f}
+
+{_notebook_finite_session_helper_code()}
 
 work_dir = Path('/kaggle/working/train_state')
 work_dir.mkdir(parents=True, exist_ok=True)
@@ -827,6 +852,7 @@ cmd = [
     '--max-hours', str(effective_hours),
     '--steps', '{train_steps}',
     '--nproc', 'auto',
+    '--log-every', '20',
     *init_from_args,
 ]
 print('Running slot {slot_slug}:', cmd)
@@ -982,15 +1008,19 @@ def _eval_worker_cell(
         )
 
     return f"""import json
+import math
 import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
+os.environ.setdefault('PYTHONUNBUFFERED', '1')
 os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
 
 _REGIME_BY_DS = {_EVAL_REGIME_BY_DATASET_ID!r}
+
+{_notebook_finite_session_helper_code()}
 
 {_notebook_shard_validator_code()}
 
@@ -1061,17 +1091,11 @@ def _resolve_eval_targets(mount_candidates, default_regime: str):
             return [(d, _REGIME_BY_DS.get(_read_ds_id(d), default_regime), True) for d in sorted(chosen, key=lambda p: p.name)]
     raise FileNotFoundError(f'Не найдены шарды оценки в {{mount_candidates}}')
 
-# Приоритет отдаём более позднему этапу (Этап 2 > Этап 1), затем большему global_step.
-candidates = []
-for session_file in Path('/kaggle/input').rglob('session.json'):
-    ckpt_file = session_file.parent / 'checkpoint.pt'
-    if ckpt_file.exists():
-        info = json.loads(session_file.read_text(encoding='utf-8'))
-        candidates.append((int(info.get('stage', 1)), int(info.get('global_step', -1)), ckpt_file))
+# Приоритет отдаём более позднему этапу (Этап 2 > Этап 1), затем большему global_step с конечным last_loss.
+candidates = _select_valid_checkpoint_candidates(Path('/kaggle/input'))
 if not candidates:
-    raise FileNotFoundError('Не найден обученный checkpoint.pt для оценки.')
-candidates.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
-ckpt_path = candidates[0][2]
+    raise FileNotFoundError('Не найден валидный checkpoint.pt (с конечным last_loss) для оценки.')
+ckpt_path = candidates[0]['ckpt_file']
 
 stage3_dirs = _resolve_stage3_shards({stage3_candidates!r})
 eval_targets = _resolve_eval_targets({eval_candidates_paths!r}, {eval_regime!r})

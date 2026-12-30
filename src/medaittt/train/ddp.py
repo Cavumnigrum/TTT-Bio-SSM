@@ -134,12 +134,16 @@ def _ddp_worker(
         # На Windows с VPN/TAP-адаптерами gloo без явного loopback-интерфейса зависает при сборке кольца.
         os.environ.setdefault("GLOO_SOCKET_IFNAME", "Loopback Pseudo-Interface 1")
 
-    dist.init_process_group(
-        backend=backend,
-        init_method=init_method,
-        rank=rank,
-        world_size=world_size,
-    )
+    init_kwargs: dict[str, Any] = {
+        "backend": backend,
+        "init_method": init_method,
+        "rank": rank,
+        "world_size": world_size,
+    }
+    if backend == "nccl" and device.type == "cuda":
+        # Явный device_id устраняет UserWarning в barrier() на много-GPU хостах.
+        init_kwargs["device_id"] = device
+    dist.init_process_group(**init_kwargs)
     readers: list[TokenShardReader] = []
     try:
         session_cfg = TrainSessionConfig(**payload["session_cfg"])

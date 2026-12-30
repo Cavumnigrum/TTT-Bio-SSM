@@ -140,16 +140,26 @@ class TrainSessionConfig:
     gamma_ewc: float = 0.0
     max_frob_radius: float | None = 1.0
     init_eta_cal: float = 0.05
+    log_every: int = 0
+    max_consecutive_nonfinite: int = 20
 
     def __post_init__(self) -> None:
         """Проверяет допустимость гиперпараметров сессии обучения."""
         if self.stage not in (1, 2):
             raise ValueError(f"Параметр stage должен быть 1 или 2, получено: {self.stage!r}")
-        for name in ("total_steps", "batch_size", "seq_len", "checkpoint_every", "cal_len", "eval_len"):
+        for name in (
+            "total_steps",
+            "batch_size",
+            "seq_len",
+            "checkpoint_every",
+            "cal_len",
+            "eval_len",
+            "max_consecutive_nonfinite",
+        ):
             val = getattr(self, name)
             if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
                 raise ValueError(f"Параметр {name} должен быть int > 0, получено: {val!r}")
-        for name in ("gap_steps", "k_inner"):
+        for name in ("gap_steps", "k_inner", "log_every"):
             val = getattr(self, name)
             if isinstance(val, bool) or not isinstance(val, int) or val < 0:
                 raise ValueError(f"Параметр {name} должен быть int >= 0, получено: {val!r}")
@@ -271,27 +281,65 @@ def _compute_aux_ttt_loss(
     return torch.stack(layer_losses).sum()
 
 
+def _compute_grad_norm(params_to_clip: list[Tensor]) -> float:
+    """Вычисляет глобальную L2-норму градиентов в FP32 без модификации тензоров."""
+    grads = [param.grad.detach().float() for param in params_to_clip if param.grad is not None]
+    if not grads:
+        return 0.0
+    norms = torch.stack([torch.linalg.vector_norm(g) for g in grads])
+    return float(torch.linalg.vector_norm(norms).item())
+
+
 def _backward_clip_step(
     loss: Tensor,
     optimizer: torch.optim.Optimizer,
     params_to_clip: list[Tensor],
     scaler: torch.amp.GradScaler | None,
     grad_clip_norm: float,
-) -> None:
-    """Выполняет backward, отсечение нормы градиента и шаг оптимизатора с учётом GradScaler."""
+) -> tuple[float, bool]:
+    """Выполняет backward, клиппинг и шаг оптимизатора; возвращает ``(grad_norm, step_applied)``."""
     if scaler is not None:
         scaler.scale(loss).backward()
         scaler.unscale_(optimizer)
         if grad_clip_norm > 0.0:
-            torch.nn.utils.clip_grad_norm_(params_to_clip, max_norm=grad_clip_norm)
+            grad_norm = float(
+                torch.nn.utils.clip_grad_norm_(params_to_clip, max_norm=grad_clip_norm).item()
+            )
+        else:
+            grad_norm = _compute_grad_norm(params_to_clip)
+        scale_before = float(scaler.get_scale())
         scaler.step(optimizer)
         scaler.update()
-        return
+        # Пол 1.0 предотвращает деградацию динамического масштаба AMP до нуля на серии выбросов.
+        if float(scaler.get_scale()) < 1.0:
+            scaler.update(1.0)
+        step_applied = math.isfinite(grad_norm) and (float(scaler.get_scale()) >= scale_before)
+        return grad_norm, step_applied
 
     loss.backward()
     if grad_clip_norm > 0.0:
-        torch.nn.utils.clip_grad_norm_(params_to_clip, max_norm=grad_clip_norm)
+        grad_norm = float(
+            torch.nn.utils.clip_grad_norm_(params_to_clip, max_norm=grad_clip_norm).item()
+        )
+    else:
+        grad_norm = _compute_grad_norm(params_to_clip)
+    if not math.isfinite(grad_norm):
+        optimizer.zero_grad(set_to_none=True)
+        return grad_norm, False
     optimizer.step()
+    return grad_norm, True
+
+
+def _format_duration(seconds: float) -> str:
+    """Форматирует длительность в компактный вид ``XhYYm`` / ``XmYYs`` / ``Xs``."""
+    sec = max(0, int(round(seconds)))
+    hours, rem = divmod(sec, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}h{minutes:02d}m"
+    if minutes > 0:
+        return f"{minutes}m{secs:02d}s"
+    return f"{secs}s"
 
 
 def compute_wsd_lr(
@@ -1383,7 +1431,9 @@ class TimeBudgetSessionRunner:
             )
         self.use_amp = self.device.type == "cuda"
         self.scaler: torch.amp.GradScaler | None = (
-            torch.amp.GradScaler("cuda", enabled=True) if self.use_amp else None
+            torch.amp.GradScaler("cuda", init_scale=16384.0, growth_interval=500, enabled=True)
+            if self.use_amp
+            else None
         )
         self._step_module = _DDPStepModule(self.model, self.log_eta_cal)
         if self.is_distributed:
@@ -1397,6 +1447,120 @@ class TimeBudgetSessionRunner:
             self.ddp_module = None
         self.global_step: int = 0
         self.last_loss: float | None = None
+        self.skipped_steps: int = 0
+        self._consecutive_nonfinite: int = 0
+        self._ema_loss: float | None = None
+
+    def _sync_all_finite(self, *tensors: Tensor) -> bool:
+        """Проверяет конечность тензоров на всех рангах до ``backward()`` во избежание deadlock."""
+        local_bad = 0 if all(bool(torch.isfinite(t).all().item()) for t in tensors) else 1
+        if not self.is_distributed:
+            return local_bad == 0
+        flag = torch.tensor([local_bad], dtype=torch.int64, device=self.device)
+        dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+        return int(flag.item()) == 0
+
+    def _record_step_outcome(
+        self,
+        *,
+        step_applied: bool,
+        forward_finite: bool,
+        loss_value: float | None,
+    ) -> None:
+        """Обновляет счётчики пропусков, EMA и защитный ``last_loss`` с проверкой предохранителя."""
+        if not forward_finite:
+            self.skipped_steps += 1
+            self._consecutive_nonfinite += 1
+            if self.is_main_process:
+                print(
+                    f"[WARN] step={self.global_step} non-finite forward loss skipped "
+                    f"(consecutive={self._consecutive_nonfinite}/{self.config.max_consecutive_nonfinite}, "
+                    f"total_skipped={self.skipped_steps})",
+                    flush=True,
+                )
+        elif not step_applied:
+            self.skipped_steps += 1
+            self._consecutive_nonfinite += 1
+            if loss_value is not None and math.isfinite(loss_value):
+                self.last_loss = loss_value
+            if self.is_main_process:
+                print(
+                    f"[WARN] step={self.global_step} non-finite/overflow grad skipped "
+                    f"(consecutive={self._consecutive_nonfinite}/{self.config.max_consecutive_nonfinite}, "
+                    f"total_skipped={self.skipped_steps})",
+                    flush=True,
+                )
+        else:
+            self._consecutive_nonfinite = 0
+            if loss_value is not None and math.isfinite(loss_value):
+                self.last_loss = loss_value
+                self._ema_loss = (
+                    loss_value
+                    if self._ema_loss is None
+                    else (0.95 * self._ema_loss + 0.05 * loss_value)
+                )
+
+        if self._consecutive_nonfinite >= self.config.max_consecutive_nonfinite:
+            raise RuntimeError(
+                f"Остановка обучения: {self._consecutive_nonfinite} подряд non-finite шагов "
+                f"(лимит max_consecutive_nonfinite={self.config.max_consecutive_nonfinite}). "
+                "Последний валидный checkpoint.pt не перезаписан."
+            )
+
+    def _log_live_step(
+        self,
+        record: dict[str, Any],
+        elapsed_sec: float,
+        steps_in_session: int,
+    ) -> None:
+        """Печатает компактную строку живого мониторинга в ``stdout`` (только ``rank 0``)."""
+        if not self.is_main_process or self.config.log_every <= 0:
+            return
+        step_num = int(record["global_step"]) + 1
+        total = self.config.total_steps
+        pct = 100.0 * float(step_num) / float(max(total, 1))
+        step_rate = float(steps_in_session) / max(elapsed_sec, 1e-6)
+        tokens_per_step = self.config.batch_size * (
+            self.config.seq_len
+            if self.config.stage == 1
+            else (self.config.cal_len + self.config.eval_len)
+        )
+        tok_s = step_rate * float(tokens_per_step)
+        eta_sec = float(max(total - step_num, 0)) / max(step_rate, 1e-9)
+        mem_str = (
+            f" mem={torch.cuda.max_memory_allocated(self.device) / (1024.0**3):.2f}G |"
+            if self.device.type == "cuda"
+            else ""
+        )
+        gnorm = record.get("grad_norm")
+        gnorm_str = "nan" if gnorm is None or not math.isfinite(float(gnorm)) else f"{float(gnorm):.2f}"
+        scale_val = record.get("amp_scale")
+        scale_str = f" scale={int(round(float(scale_val)))}" if scale_val is not None else ""
+        ema_str = "n/a" if self._ema_loss is None else f"{self._ema_loss:.4f}"
+        loss_raw = record.get("loss")
+        loss_str = "SKIP" if loss_raw is None else f"{float(loss_raw):.4f}"
+        lr_val = float(record.get("lr", 0.0))
+        if self.config.stage == 1:
+            jepa = record.get("jepa_loss")
+            vic = record.get("vicreg_loss")
+            aux = record.get("aux_loss")
+            comp = (
+                f"jepa={float(jepa):.4f} vic={float(vic):.4f} aux={float(aux):.4f}"
+                if jepa is not None and vic is not None and aux is not None
+                else "skipped=non_finite"
+            )
+            head = f"loss={loss_str} (ema={ema_str})"
+        else:
+            eta_cal = record.get("eta_cal_mean")
+            comp = f"eta_cal={float(eta_cal):.4f}" if eta_cal is not None else "skipped=non_finite"
+            head = f"eval_nll={loss_str} (ema={ema_str})"
+        print(
+            f"[stage={self.config.stage} | step {step_num:5d}/{total} ({pct:5.1f}%)] "
+            f"{head} | {comp} | gnorm={gnorm_str}{scale_str} lr={lr_val:.2e} | "
+            f"{tok_s:.0f} tok/s |{mem_str} skip={self.skipped_steps} | "
+            f"elapsed={_format_duration(elapsed_sec)} eta={_format_duration(eta_sec)}",
+            flush=True,
+        )
 
     def _barrier(self) -> None:
         """Синхронизирует процессы DDP, если обучение распределённое."""
@@ -1495,6 +1659,7 @@ class TimeBudgetSessionRunner:
             "device": str(self.device),
             "amp_enabled": self.use_amp,
             "world_size": int(self.world_size),
+            "skipped_steps": int(self.skipped_steps),
             "updated_at_utc": datetime.now(timezone.utc).isoformat(),
         }
 
@@ -1575,7 +1740,9 @@ class TimeBudgetSessionRunner:
             param for group in self.optimizer.param_groups for param in group["params"] if param.requires_grad
         ]
         active_scaler = self.scaler if self.use_amp else None
+        amp_scale_val: float | None = float(active_scaler.get_scale()) if active_scaler is not None else None
         callable_mod: nn.Module = self._step_module if self.ddp_module is None else self.ddp_module
+        cur_lr = float(self.optimizer.param_groups[0]["lr"])
 
         if self.config.stage == 1:
             batch = self.sampler.sample_stage1_batch(
@@ -1595,7 +1762,23 @@ class TimeBudgetSessionRunner:
                 lambda_aux=self.config.lambda_aux,
                 use_amp=self.use_amp,
             )
-            _backward_clip_step(
+            if not self._sync_all_finite(total_loss, jepa_loss, vic_loss, aux_loss):
+                self.model.zero_grad(set_to_none=True)
+                self.optimizer.zero_grad(set_to_none=True)
+                self._record_step_outcome(step_applied=False, forward_finite=False, loss_value=None)
+                return {
+                    "stage": 1,
+                    "global_step": self.global_step,
+                    "loss": None,
+                    "jepa_loss": None,
+                    "vicreg_loss": None,
+                    "aux_loss": None,
+                    "grad_norm": None,
+                    "amp_scale": amp_scale_val,
+                    "skipped": True,
+                    "lr": cur_lr,
+                }
+            grad_norm, step_applied = _backward_clip_step(
                 total_loss, self.optimizer, params_to_clip, active_scaler, self.config.grad_clip_norm
             )
             avg_total, avg_jepa, avg_vic, avg_aux = self._sync_metrics(
@@ -1606,7 +1789,9 @@ class TimeBudgetSessionRunner:
                     float(aux_loss.item()),
                 ]
             )
-            self.last_loss = avg_total
+            self._record_step_outcome(
+                step_applied=step_applied, forward_finite=True, loss_value=avg_total
+            )
             return {
                 "stage": 1,
                 "global_step": self.global_step,
@@ -1614,7 +1799,10 @@ class TimeBudgetSessionRunner:
                 "jepa_loss": avg_jepa,
                 "vicreg_loss": avg_vic,
                 "aux_loss": avg_aux,
-                "lr": float(self.optimizer.param_groups[0]["lr"]),
+                "grad_norm": grad_norm if math.isfinite(grad_norm) else None,
+                "amp_scale": float(active_scaler.get_scale()) if active_scaler is not None else None,
+                "skipped": not step_applied,
+                "lr": cur_lr,
             }
 
         cal_batch, eval_batch = self.sampler.sample_stage2_bilevel_batch(
@@ -1640,20 +1828,40 @@ class TimeBudgetSessionRunner:
             max_frob_radius=self.config.max_frob_radius,
             use_amp=self.use_amp,
         )
-        _backward_clip_step(
+        if not self._sync_all_finite(eval_nll, eta_mean):
+            self.model.zero_grad(set_to_none=True)
+            self.optimizer.zero_grad(set_to_none=True)
+            self._record_step_outcome(step_applied=False, forward_finite=False, loss_value=None)
+            return {
+                "stage": 2,
+                "global_step": self.global_step,
+                "loss": None,
+                "eval_nll": None,
+                "eta_cal_mean": None,
+                "grad_norm": None,
+                "amp_scale": amp_scale_val,
+                "skipped": True,
+                "lr": cur_lr,
+            }
+        grad_norm, step_applied = _backward_clip_step(
             eval_nll, self.optimizer, params_to_clip, active_scaler, self.config.grad_clip_norm
         )
         avg_nll, avg_eta = self._sync_metrics(
             [float(eval_nll.detach().item()), float(eta_mean.item())]
         )
-        self.last_loss = avg_nll
+        self._record_step_outcome(
+            step_applied=step_applied, forward_finite=True, loss_value=avg_nll
+        )
         return {
             "stage": 2,
             "global_step": self.global_step,
             "loss": avg_nll,
             "eval_nll": avg_nll,
             "eta_cal_mean": avg_eta,
-            "lr": float(self.optimizer.param_groups[0]["lr"]),
+            "grad_norm": grad_norm if math.isfinite(grad_norm) else None,
+            "amp_scale": float(active_scaler.get_scale()) if active_scaler is not None else None,
+            "skipped": not step_applied,
+            "lr": cur_lr,
         }
 
     def run(self, max_steps: int | None = None) -> dict[str, Any]:
@@ -1663,6 +1871,14 @@ class TimeBudgetSessionRunner:
 
         if self.checkpoint_path.exists():
             self.load_checkpoint()
+
+        if self.is_main_process and self.config.log_every > 0:
+            print(
+                f"[MedAITTT] start stage={self.config.stage} steps={self.global_step}/{self.config.total_steps} "
+                f"world_size={self.world_size} batch={self.config.batch_size} seq_len={self.config.seq_len} "
+                f"device={self.device} amp={self.use_amp} log_every={self.config.log_every}",
+                flush=True,
+            )
 
         start_time = time.monotonic()
         budget_sec = float(self.config.max_hours) * 3600.0
@@ -1681,7 +1897,28 @@ class TimeBudgetSessionRunner:
                 self._append_metrics(record)
             self.global_step += 1
             steps_in_session += 1
-            if self.global_step % self.config.checkpoint_every == 0:
-                self.save_checkpoint("running", time.monotonic() - start_time)
+            if (
+                self.is_main_process
+                and self.config.log_every > 0
+                and (
+                    steps_in_session == 1
+                    or self.global_step % self.config.log_every == 0
+                    or self.global_step == self.config.total_steps
+                )
+            ):
+                self._log_live_step(record, time.monotonic() - start_time, steps_in_session)
+            if (
+                self.global_step % self.config.checkpoint_every == 0
+                and self._consecutive_nonfinite == 0
+            ):
+                saved_elapsed = time.monotonic() - start_time
+                self.save_checkpoint("running", saved_elapsed)
+                if self.is_main_process and self.config.log_every > 0:
+                    loss_lbl = "none" if self.last_loss is None else f"{self.last_loss:.4f}"
+                    print(
+                        f"[ckpt] saved step={self.global_step}/{self.config.total_steps} "
+                        f"loss={loss_lbl} skipped={self.skipped_steps} elapsed={_format_duration(saved_elapsed)}",
+                        flush=True,
+                    )
 
         return self.save_checkpoint("completed", time.monotonic() - start_time)

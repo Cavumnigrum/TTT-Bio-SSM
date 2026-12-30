@@ -224,6 +224,7 @@ def _cmd_train_session(args: argparse.Namespace) -> int:
         gamma_ewc=args.gamma_ewc,
         max_frob_radius=args.max_frob_radius,
         init_eta_cal=args.init_eta_cal,
+        log_every=args.log_every,
     )
     world_size = resolve_ddp_world_size(args.nproc, args.batch_size, bool(args.cpu))
     if world_size > 1:
@@ -530,6 +531,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("auto", "nccl", "gloo"),
         default="auto",
         help="Бэкенд torch.distributed (auto -> nccl на CUDA, gloo на CPU).",
+    )
+    p_train.add_argument(
+        "--log-every",
+        type=int,
+        default=10,
+        help="Интервал живого вывода метрик в stdout в шагах (0 — отключить).",
     )
     p_train.set_defaults(func=_cmd_train_session)
 

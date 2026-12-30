@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 from medaittt.config import ModelConfig
+from medaittt.model.frontend import EXO_PHYSICAL_THRESHOLD, compress_physical_fp32
 from medaittt.shards.schema import EXO_DIM
 
 _DT_EMB_DIM: int = 8
@@ -899,7 +900,12 @@ class ElasticGatedTTTBlock(nn.Module):
                 self.ttt_norm.bias.float(),
                 self.ttt_norm.eps,
             )
-        h_mid = h_in + _linear_op(ttt_out_fp32.to(dtype=q.dtype), self.p_o, False)
+        ttt_cast = (
+            ttt_out_fp32.clamp(-65500.0, 65500.0).to(dtype=q.dtype)
+            if q.dtype == torch.float16
+            else ttt_out_fp32.to(dtype=q.dtype)
+        )
+        h_mid = h_in + _linear_op(ttt_cast, self.p_o, False)
         h_ffn = _layer_norm_op(h_mid, self.norm_ffn, False)
         ffn_act = F.silu(_linear_op(h_ffn, self.swiglu_gate, False)) * _linear_op(h_ffn, self.swiglu_up, False)
         return h_mid + _linear_op(ffn_act, self.swiglu_down, False)
@@ -935,17 +941,19 @@ class ElasticGatedTTTBlock(nn.Module):
                 f"Ожидалась форма u_exo_next {(*lead_shape, EXO_DIM)}, получено: {tuple(u_exo_next.shape)}"
             )
         dt_clean = _normalize_dt_tensor(dt_next, lead_shape)
-        u_clean = torch.nan_to_num(u_exo_next, nan=0.0, posinf=0.0, neginf=0.0)
-        dt_emb = _encode_log_dt(dt_clean)
-
-        if force_fp32:
-            with torch.amp.autocast(device_type=h_curr.device.type, enabled=False):
+        with torch.amp.autocast(device_type=h_curr.device.type, enabled=False):
+            u_clean = compress_physical_fp32(
+                torch.nan_to_num(u_exo_next.float(), nan=0.0, posinf=0.0, neginf=0.0),
+                EXO_PHYSICAL_THRESHOLD,
+            )
+            dt_emb = _encode_log_dt(dt_clean)
+            if force_fp32:
                 h_c_norm = _layer_norm_op(h_curr.float(), self.norm_ttt, True)
                 h_n_norm = _layer_norm_op(h_next.float(), self.norm_ttt, True)
                 key = (
                     _linear_op(h_c_norm, self.p_k, True)
-                    + _linear_op(u_clean.float(), self.p_u, True)
-                    + _linear_op(dt_emb.float(), self.p_delta, True)
+                    + _linear_op(u_clean, self.p_u, True)
+                    + _linear_op(dt_emb, self.p_delta, True)
                 )
                 target = _linear_op(h_n_norm, self.p_v, True).detach()
                 return key, target

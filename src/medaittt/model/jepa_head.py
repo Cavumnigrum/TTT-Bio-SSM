@@ -7,6 +7,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 from medaittt.config import ModelConfig
+from medaittt.model.frontend import EXO_PHYSICAL_THRESHOLD, compress_physical_fp32
 from medaittt.shards.schema import EXO_DIM
 
 _HORIZON_EMB_DIM: int = 64
@@ -126,32 +127,20 @@ class MultiHorizonJEPAHead(nn.Module):
         """
         dt_norm = self._validate_inputs(h_top, u_exo_future, dt_horizon_sec, horizon_idx)
         lead_shape = tuple(int(dim) for dim in h_top.shape[:-1])
-        u_clean = torch.nan_to_num(u_exo_future, nan=0.0, posinf=0.0, neginf=0.0)
-        dt_emb = _encode_log_dt_16(dt_norm)
-
-        if force_fp32:
-            with torch.amp.autocast(device_type=h_top.device.type, enabled=False):
-                h_emb_vec = self.horizon_emb.weight[horizon_idx].float()
-                h_emb = h_emb_vec.view(*((1,) * len(lead_shape)), _HORIZON_EMB_DIM).expand(
-                    *lead_shape, _HORIZON_EMB_DIM
-                )
-                features = torch.cat((h_top.float(), u_clean.float(), dt_emb, h_emb), dim=-1)
-                hidden = self.act(F.linear(features, self.fc1.weight.float(), self.fc1.bias.float()))
-                out = F.linear(hidden, self.fc2.weight.float(), self.fc2.bias.float())
-                z_mean, raw_logvar = out.chunk(2, dim=-1)
-                return z_mean, _soft_clamp_logvar(raw_logvar)
-
-        target_dtype = h_top.dtype
-        idx_tensor = torch.tensor(horizon_idx, dtype=torch.long, device=h_top.device)
-        h_emb_vec = self.horizon_emb(idx_tensor).to(dtype=target_dtype)
-        h_emb = h_emb_vec.view(*((1,) * len(lead_shape)), _HORIZON_EMB_DIM).expand(
-            *lead_shape, _HORIZON_EMB_DIM
-        )
-        features = torch.cat(
-            (h_top, u_clean.to(dtype=target_dtype), dt_emb.to(dtype=target_dtype), h_emb),
-            dim=-1,
-        )
-        hidden = self.act(self.fc1(features))
-        out = self.fc2(hidden)
-        z_mean, raw_logvar = out.chunk(2, dim=-1)
-        return z_mean, _soft_clamp_logvar(raw_logvar)
+        # Ствол гауссовского NLL всегда считаем в FP32 с C1-сжатием u_exo, исключая NaN в FP16.
+        with torch.amp.autocast(device_type=h_top.device.type, enabled=False):
+            u_clean = compress_physical_fp32(
+                torch.nan_to_num(u_exo_future.float(), nan=0.0, posinf=0.0, neginf=0.0),
+                EXO_PHYSICAL_THRESHOLD,
+            )
+            dt_emb = _encode_log_dt_16(dt_norm)
+            idx_tensor = torch.tensor(horizon_idx, dtype=torch.long, device=h_top.device)
+            h_emb_vec = self.horizon_emb(idx_tensor).float()
+            h_emb = h_emb_vec.view(*((1,) * len(lead_shape)), _HORIZON_EMB_DIM).expand(
+                *lead_shape, _HORIZON_EMB_DIM
+            )
+            features = torch.cat((h_top.float(), u_clean, dt_emb, h_emb), dim=-1)
+            hidden = self.act(F.linear(features, self.fc1.weight.float(), self.fc1.bias.float()))
+            out = F.linear(hidden, self.fc2.weight.float(), self.fc2.bias.float())
+            z_mean, raw_logvar = out.chunk(2, dim=-1)
+            return z_mean, _soft_clamp_logvar(raw_logvar)

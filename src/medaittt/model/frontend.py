@@ -20,8 +20,31 @@ from medaittt.shards.schema import (
 
 _NUM_BRANCH_IN_DIM: int = NUM_CHANNELS * 3 + 1 + EXO_DIM + EXO_MASK_DIM
 _WAVE_ENCODE_CHUNK: int = 256
+NUM_PHYSICAL_THRESHOLD: float = 10.0
+EXO_PHYSICAL_THRESHOLD: float = 2.0
 # Соответствие групп m_exo каналам u_exo: 0..7 циркадные (группа 0), 8 (1), 9 (2), 10..11 (3).
 _EXO_GROUP_INDEX: tuple[int, ...] = (0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 3)
+
+
+def compress_physical_fp32(x: Tensor, threshold: float) -> Tensor:
+    """Сохраняет тождественность при ``|x| <= threshold`` и C1-гладко сжимает хвост логарифмом.
+
+    В точке ``|x| = threshold`` значение равно ``threshold``, а производная равна ``1.0``,
+    поэтому нормированные признаки, циркадные гармоники ``[-1, 1]`` и маскированные нули
+    не искажаются, тогда как сырые физические счётчики (например, ``70858`` шагов)
+    отображаются в безопасный для ``float16`` диапазон ``~23``.
+
+    Args:
+        x: Входной FP32-тензор после санитизации ``NaN/Inf``.
+        threshold: Порог линейного ядра (``> 0``).
+
+    Returns:
+        Сжатый FP32-тензор той же формы, что ``x``.
+    """
+    ax = x.abs()
+    # clamp_min(1.0) удерживает неактивную ветку log() безопасной для обратного прохода.
+    compressed = torch.sign(x) * (threshold + threshold * torch.log((ax / threshold).clamp_min(1.0)))
+    return torch.where(ax <= threshold, x, compressed)
 
 
 def _sanitize_mask(mask: Tensor) -> Tensor:
@@ -220,20 +243,26 @@ class DualPathFrontEnd(nn.Module):
         u_exo: Tensor,
         m_exo: Tensor,
     ) -> Tensor:
-        """Очищает и кодирует нумерическую и экзогенную ветку в размерность branch_dim."""
-        m_num_clean = _sanitize_mask(m_num)
-        x_num_clean = _masked_sanitize(x_num, m_num_clean)
-        delta_clean = torch.nan_to_num(delta_num, nan=0.0, posinf=0.0, neginf=0.0).clamp_min(0.0)
-        log_delta = torch.log1p(delta_clean / 60.0)
-        sqi_clean = _sanitize_mask(sqi).unsqueeze(-1)
-        m_exo_clean = _sanitize_mask(m_exo)
-        exo_ch_mask = m_exo_clean.index_select(dim=-1, index=self._exo_group_index)
-        u_exo_clean = _masked_sanitize(u_exo, exo_ch_mask)
-        num_features = torch.cat(
-            (x_num_clean, m_num_clean, log_delta, sqi_clean, u_exo_clean, m_exo_clean),
-            dim=-1,
-        )
-        return self.num_encoder(num_features)
+        """Очищает и C1-гладко сжимает нумерическую и экзогенную ветки строго в FP32."""
+        # Линейное ядро сохраняет нормированные входы и нули; лог-хвост исключает переполнение FP16.
+        with torch.amp.autocast(device_type=x_num.device.type, enabled=False):
+            m_num_clean = _sanitize_mask(m_num.float())
+            x_num_clean = compress_physical_fp32(
+                _masked_sanitize(x_num.float(), m_num_clean), NUM_PHYSICAL_THRESHOLD
+            )
+            delta_clean = torch.nan_to_num(delta_num.float(), nan=0.0, posinf=0.0, neginf=0.0).clamp_min(0.0)
+            log_delta = torch.log1p(delta_clean / 60.0)
+            sqi_clean = _sanitize_mask(sqi.float()).unsqueeze(-1)
+            m_exo_clean = _sanitize_mask(m_exo.float())
+            exo_ch_mask = m_exo_clean.index_select(dim=-1, index=self._exo_group_index)
+            u_exo_clean = compress_physical_fp32(
+                _masked_sanitize(u_exo.float(), exo_ch_mask), EXO_PHYSICAL_THRESHOLD
+            )
+            num_features = torch.cat(
+                (x_num_clean, m_num_clean, log_delta, sqi_clean, u_exo_clean, m_exo_clean),
+                dim=-1,
+            )
+        return self.num_encoder(num_features.to(dtype=self.num_encoder[0].weight.dtype))
 
     def _encode_wave_chunk(self, wave_chunk: Tensor) -> Tensor:
         """Кодирует один чанк волновых окон (GroupNorm не зависит от размера батча)."""

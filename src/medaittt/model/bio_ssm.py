@@ -10,6 +10,7 @@ from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint as _activation_checkpoint
 
 from medaittt.config import ModelConfig
+from medaittt.model.frontend import EXO_PHYSICAL_THRESHOLD, compress_physical_fp32
 from medaittt.shards.schema import EXO_DIM
 
 _TAYLOR_THRESHOLD: float = 1e-2
@@ -414,12 +415,12 @@ class BioSSMBlock(nn.Module):
         b_im = u_masked.unsqueeze(-1) * raw_b_im.unsqueeze(-2)
         b_raw = torch.stack((b_re, b_im), dim=-1)
 
-        u_exo_clean = torch.nan_to_num(u_exo.float(), nan=0.0, posinf=0.0, neginf=0.0)
-        if force_fp32:
-            # На FP16-весах прямой вызов exo_proj усекает u_exo до half и портит шаг Phi_ref.
-            exo_ch = _linear_fp32(u_exo_clean, self.exo_proj)
-        else:
-            exo_ch = self.exo_proj(u_exo_clean.to(dtype=self.exo_proj.weight.dtype)).float()
+        u_exo_clean = compress_physical_fp32(
+            torch.nan_to_num(u_exo.float(), nan=0.0, posinf=0.0, neginf=0.0),
+            EXO_PHYSICAL_THRESHOLD,
+        )
+        # Всегда считаем exo_proj в FP32, чтобы исключить усечение u_exo до half на FP16-весах.
+        exo_ch = _linear_fp32(u_exo_clean, self.exo_proj)
         exo_ch = exo_ch.view(*u_exo_clean.shape[:-1], self.inner_dim, 2)
         g_raw = exo_ch.unsqueeze(-2) * self.exo_mode_weight.float()
 
@@ -436,13 +437,13 @@ class BioSSMBlock(nn.Module):
         h_curr: Tensor,
         force_fp32: bool = False,
     ) -> Tensor:
-        """Считывает выход ``y`` из текущего скрытого состояния и входных активаций."""
-        h_f = h_curr.float()
-        state_out = (c_re.unsqueeze(-2) * h_f[..., 0] + c_im.unsqueeze(-2) * h_f[..., 1]).sum(dim=-1)
-        y_ch = (state_out + self.skip_d.float() * u_act.float()) * gate.float()
-        if force_fp32:
+        """Считывает выход ``y`` из текущего скрытого состояния и входных активаций в FP32."""
+        # Произведение (state_out + skip_d * u_act) * gate легко превышает FP16 max; out_proj идёт в FP32.
+        with torch.amp.autocast(device_type=u_act.device.type, enabled=False):
+            h_f = h_curr.float()
+            state_out = (c_re.unsqueeze(-2) * h_f[..., 0] + c_im.unsqueeze(-2) * h_f[..., 1]).sum(dim=-1)
+            y_ch = (state_out + self.skip_d.float() * u_act.float()) * gate.float()
             return _linear_fp32(y_ch, self.out_proj)
-        return self.out_proj(y_ch.to(dtype=self.out_proj.weight.dtype))
 
     def _discretize_slice(
         self,

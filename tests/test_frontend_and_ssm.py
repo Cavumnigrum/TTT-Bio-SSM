@@ -538,3 +538,85 @@ def test_checkpointed_chunked_ssm_and_frontend_exact_grads_and_low_memory() -> N
         assert torch.allclose(grads_opt[name], grads_raw[name], atol=1e-5, rtol=1e-5), (
             f"Расхождение градиента {name}: max_diff={(grads_opt[name] - grads_raw[name]).abs().max().item()}"
         )
+
+
+def test_extreme_physical_exo_and_num_stay_finite_under_fp16_autocast() -> None:
+    """Проверяет устойчивость FP16-прохода и равенство scan==step при u_exo=75000 и x_num=80000."""
+    from medaittt.model.backbone import MedAITTTModel
+    from medaittt.train.losses import vicreg_loss
+    from medaittt.train.stages import _compute_aux_ttt_loss, _compute_multih_jepa_loss
+
+    torch.manual_seed(31)
+    cfg = ModelConfig.tiny()
+    model = MedAITTTModel(cfg).train()
+    gen = torch.Generator().manual_seed(37)
+    batch = _make_batch(batch_size=2, seq_len=32, generator=gen, m_wave_prob=0.5)
+    x_num = batch.x_num.clone()
+    x_num[:, :, 0] = 80000.0
+    u_exo = batch.u_exo.clone()
+    u_exo[:, :, 8] = 75000.0
+    m_num = batch.m_num.clone()
+    m_num[:, :, 0] = 1.0
+    m_exo = batch.m_exo.clone()
+    m_exo[:, :, 1] = 1.0
+    extreme = TokenBatch(
+        t_sec=batch.t_sec,
+        dt_sec=batch.dt_sec,
+        x_num=x_num,
+        m_num=m_num,
+        delta_num=batch.delta_num,
+        sqi=batch.sqi,
+        u_exo=u_exo,
+        m_exo=m_exo,
+        x_wave=batch.x_wave,
+        m_wave=batch.m_wave,
+        valid_mask=batch.valid_mask,
+    )
+
+    with torch.amp.autocast(device_type="cpu", dtype=torch.float16, enabled=True):
+        fs = model.init_fast_states()
+        out = model.forward_sequence(extreme, fast_states=fs, modality_dropout_p=0.0)
+        jepa_loss = _compute_multih_jepa_loss(model, extreme, out)
+        vic_loss = vicreg_loss(out.x_enc, extreme.valid_mask) + vicreg_loss(out.h_top, extreme.valid_mask)
+        aux_loss = _compute_aux_ttt_loss(model, extreme, out, fs)
+        total_loss = jepa_loss + vic_loss + 0.5 * aux_loss
+
+        # Имитируем CUDA FP16 half-активации на входах jepa_head и compute_key_and_target.
+        z_m, z_lv = model.jepa_head(
+            out.h_top[:, :-1].half(),
+            extreme.u_exo[:, 1:].half(),
+            extreme.dt_sec[:, 1:],
+            horizon_idx=0,
+        )
+        key_half, tgt_half = model.ettt_layers[0].compute_key_and_target(
+            out.ettt_aux_pairs[0].h_curr.half(),
+            out.ettt_aux_pairs[0].h_next.half(),
+            extreme.u_exo[:, 1:].half(),
+            extreme.dt_sec[:, 1:],
+        )
+
+    assert torch.isfinite(out.x_enc).all()
+    assert torch.isfinite(out.h_top).all()
+    assert torch.isfinite(z_m).all() and torch.isfinite(z_lv).all()
+    assert torch.isfinite(key_half).all() and torch.isfinite(tgt_half).all()
+    for name, val in (("jepa", jepa_loss), ("vic", vic_loss), ("aux", aux_loss), ("total", total_loss)):
+        assert torch.isfinite(val), f"Неконечный {name}: {val}"
+        assert float(val.item()) < 50.0, f"Взрыв масштаба {name}: {val.item()}"
+
+    total_loss.backward()
+    for name, param in model.named_parameters():
+        if param.grad is not None:
+            assert torch.isfinite(param.grad).all(), f"Неконечный градиент {name}"
+
+    # Проверка эквивалентности forward_sequence == step на экстремальном u_exo=75000.
+    model.eval()
+    with torch.no_grad():
+        fs_eval = model.init_fast_states()
+        out_seq = model.forward_sequence(extreme, fast_states=fs_eval, modality_dropout_p=0.0)
+        carry = model.init_carry(batch_size=2, device=extreme.x_num.device)
+        h_steps: list[torch.Tensor] = []
+        for idx in range(32):
+            step_out, carry = model.step(_slice_step_batch(extreme, idx), carry, fs_eval)
+            h_steps.append(step_out.h_top)
+        h_loop = torch.stack(h_steps, dim=1)
+        assert torch.allclose(out_seq.h_top, h_loop, atol=1e-5, rtol=1e-5)

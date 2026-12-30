@@ -1217,7 +1217,7 @@ def test_cli_kaggle_make_multi_shard_stage2_and_windows_path_guards(tmp_path: Pa
     assert "'/kaggle/input/tier0'" in multi_eval_src
     assert "'/kaggle/input/stanford'" in multi_eval_src
     assert "'--regime', 'wearable_5min'" in multi_eval_src
-    assert "(int(info.get('stage', 1)), int(info.get('global_step', -1)), ckpt_file)" in multi_eval_src
+    assert "_select_valid_checkpoint_candidates(Path('/kaggle/input'))" in multi_eval_src
 
     # 4. Windows-пути в train_events_relpath и неоднозначность eval_shard_slug -> ValueError.
     gen = KagglePackageGenerator("meduser")
@@ -1672,3 +1672,68 @@ def test_multishard_resolver_skips_truncated_zero_byte_shard_with_warning(
     nb_eval = eval_ns["_resolve_eval_targets"]([str(ds_root)], "intraop_fast")  # type: ignore[operator]
     assert [(p.name, reg, is_multi) for p, reg, is_multi in nb_eval] == [("vitaldb_eval", "intraop_fast", True)]
     assert "broken_eval" in capsys.readouterr().err
+
+
+def test_generated_notebooks_skip_nan_checkpoints_and_enable_live_logs(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Проверяет живой вывод ``--log-every 20`` и пропуск чекпоинтов с ``last_loss: NaN``."""
+    import ast
+    import math
+    import sys
+
+    gen = KagglePackageGenerator("alerov")
+    kernels = gen.generate_ping_pong_kernels(
+        tmp_path / "kernels",
+        shard_dataset_slugs=["alerov/medaittt-shards"],
+    )
+    train_src = "".join(
+        json.loads((kernels["medaittt-train-a"] / "medaittt-train-a.ipynb").read_text(encoding="utf-8"))["cells"][1]["source"]
+    )
+    eval_src = "".join(
+        json.loads((kernels["medaittt-eval"] / "medaittt-eval.ipynb").read_text(encoding="utf-8"))["cells"][1]["source"]
+    )
+    ast.parse(train_src)
+    ast.parse(eval_src)
+    assert "PYTHONUNBUFFERED" in train_src
+    assert "'--log-every', '20'" in train_src
+    assert "PYTHONUNBUFFERED" in eval_src
+
+    fake_in = tmp_path / "fake_input"
+    poisoned = fake_in / "slot_a"
+    healthy = fake_in / "slot_b"
+    poisoned.mkdir(parents=True)
+    healthy.mkdir(parents=True)
+    (poisoned / "checkpoint.pt").write_bytes(b"bad")
+    (poisoned / "session.json").write_text(
+        '{"stage": 1, "global_step": 10000, "last_loss": NaN}',
+        encoding="utf-8",
+    )
+    (healthy / "checkpoint.pt").write_bytes(b"good")
+    (healthy / "session.json").write_text(
+        '{"stage": 1, "global_step": 400, "last_loss": 3.25}',
+        encoding="utf-8",
+    )
+
+    def _exec_helper(cell_src: str) -> dict[str, object]:
+        tree = ast.parse(cell_src)
+        selected = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "_select_valid_checkpoint_candidates"
+        ]
+        assert len(selected) == 1, "В ячейке отсутствует хелпер _select_valid_checkpoint_candidates"
+        ns: dict[str, object] = {"json": json, "math": math, "Path": Path, "sys": sys}
+        exec(compile(ast.Module(body=selected, type_ignores=[]), "<nb>", "exec"), ns)
+        return ns
+
+    train_ns = _exec_helper(train_src)
+    eval_ns = _exec_helper(eval_src)
+    for ns in (train_ns, eval_ns):
+        chosen = ns["_select_valid_checkpoint_candidates"](fake_in)  # type: ignore[operator]
+        assert [(item["stage"], item["global_step"], item["session_file"].parent.name) for item in chosen] == [
+            (1, 400, "slot_b")
+        ]
+        err = capsys.readouterr().err
+        assert "WARNING:" in err and "slot_a" in err
