@@ -1,6 +1,6 @@
 {
   "slot": "medaittt-train-a",
   "max_hours": 10.75,
-  "dry_run": false,
-  "updated_at_utc": "2026-12-30T13:11:00.869877+00:00"
+  "dry_run": true,
+  "updated_at_utc": "2026-12-30T23:34:47.310861+00:00"
 }
