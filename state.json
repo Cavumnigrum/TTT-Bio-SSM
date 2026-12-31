@@ -98,7 +98,12 @@
       "ts_utc": "2026-12-31T15:54:50.441333+00:00",
       "event": "dry_run_retry",
       "detail": "В выходе Kaggle отсутствует session.json"
+    },
+    {
+      "ts_utc": "2026-12-31T21:40:33.339205+00:00",
+      "event": "dry_run_retry",
+      "detail": "В выходе Kaggle отсутствует session.json"
     }
   ],
-  "updated_at_utc": "2026-12-31T15:54:50.441343+00:00"
+  "updated_at_utc": "2026-12-31T21:40:33.339215+00:00"
 }
